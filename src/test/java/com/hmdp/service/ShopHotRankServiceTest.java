@@ -3,6 +3,7 @@ package com.hmdp.service;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.entity.ShopHotEvent;
 import com.hmdp.mapper.ShopHotEventMapper;
+import org.apache.rocketmq.client.producer.SendCallback;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -45,21 +46,29 @@ class ShopHotRankServiceTest {
     }
 
     private ShopHotEvent parseSent() {
-        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
-        verify(rocketMQTemplate, atLeastOnce()).convertAndSend(eq(ShopHotRankService.EVENT_TOPIC), captor.capture());
-        return JSONUtil.toBean(captor.getValue(), ShopHotEvent.class);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Object> payload = ArgumentCaptor.forClass(Object.class);
+        verify(rocketMQTemplate, atLeastOnce())
+                .asyncSend(eq(ShopHotRankService.EVENT_TOPIC), payload.capture(), any(SendCallback.class));
+        // 确保事件走异步发送而不是同步发送
+        verify(rocketMQTemplate, never()).convertAndSend(eq(ShopHotRankService.EVENT_TOPIC), anyString());
+        return JSONUtil.toBean(String.valueOf(payload.getValue()), ShopHotEvent.class);
     }
 
     @Test
-    @DisplayName("浏览事件：生成唯一 view 事件并发送到 MQ")
-    void recordView_sendsUniqueViewEvent() {
+    @DisplayName("浏览事件：异步发送唯一 view 事件到 MQ（asyncSend，不阻塞业务线程）")
+    void recordView_sendsUniqueViewEventAsync() {
         service.recordView(10L, 7L);
         service.recordView(10L, 7L);
 
-        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
-        verify(rocketMQTemplate, times(2)).convertAndSend(eq(ShopHotRankService.EVENT_TOPIC), captor.capture());
-        ShopHotEvent first = JSONUtil.toBean(captor.getAllValues().get(0), ShopHotEvent.class);
-        ShopHotEvent second = JSONUtil.toBean(captor.getAllValues().get(1), ShopHotEvent.class);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Object> payload = ArgumentCaptor.forClass(Object.class);
+        verify(rocketMQTemplate, times(2))
+                .asyncSend(eq(ShopHotRankService.EVENT_TOPIC), payload.capture(), any(SendCallback.class));
+        verify(rocketMQTemplate, never()).convertAndSend(anyString(), anyString());
+
+        ShopHotEvent first = JSONUtil.toBean(String.valueOf(payload.getAllValues().get(0)), ShopHotEvent.class);
+        ShopHotEvent second = JSONUtil.toBean(String.valueOf(payload.getAllValues().get(1)), ShopHotEvent.class);
         assertEquals(ShopHotRankService.TYPE_VIEW, first.getEventType());
         assertEquals(10L, first.getShopId());
         assertEquals(7L, first.getUserId());
@@ -69,7 +78,7 @@ class ShopHotRankServiceTest {
     }
 
     @Test
-    @DisplayName("下单/支付事件：eventId 使用业务幂等键 order:{id} / pay:{id}")
+    @DisplayName("下单/支付事件：eventId 使用业务幂等键 order:{id} / pay:{id}，走异步发送")
     void orderAndPayEvents_useDeterministicEventId() {
         service.publishOrderEvent(10L, 7L, 555L);
         ShopHotEvent orderEvent = parseSent();
@@ -85,14 +94,27 @@ class ShopHotRankServiceTest {
     }
 
     @Test
-    @DisplayName("事件发布：缺少店铺/订单号不发送；MQ 异常不向业务方抛出")
-    void publishEvent_guardsAndSwallowsMqFailure() {
+    @DisplayName("事件异步发送：回调失败仅记录日志不抛出，成功回调正常返回")
+    void asyncSend_callbacksDoNotThrow() {
+        service.recordView(10L, 1L);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<SendCallback> callback = ArgumentCaptor.forClass(SendCallback.class);
+        verify(rocketMQTemplate).asyncSend(eq(ShopHotRankService.EVENT_TOPIC), any(Object.class), callback.capture());
+        assertDoesNotThrow(() -> callback.getValue().onException(new RuntimeException("broker down")));
+        assertDoesNotThrow(() -> callback.getValue().onSuccess(null));
+    }
+
+    @Test
+    @DisplayName("事件发布：缺少店铺/订单号不发送；asyncSend 同步抛异常也不向业务方抛出")
+    void publishEvent_guardsAndSwallowsSyncFailure() {
         service.recordView(null, 1L);
         service.publishOrderEvent(null, 1L, 2L);
         service.publishPayEvent(1L, 1L, null);
         verifyNoInteractions(rocketMQTemplate);
 
-        doThrow(new RuntimeException("mq down")).when(rocketMQTemplate).convertAndSend(anyString(), anyString());
+        doThrow(new RuntimeException("producer unavailable"))
+                .when(rocketMQTemplate).asyncSend(anyString(), any(Object.class), any(SendCallback.class));
         assertDoesNotThrow(() -> service.recordView(10L, 1L));
     }
 

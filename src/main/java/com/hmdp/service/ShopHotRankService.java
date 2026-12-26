@@ -7,6 +7,8 @@ import com.hmdp.entity.Shop;
 import com.hmdp.entity.ShopHotEvent;
 import com.hmdp.mapper.ShopHotEventMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.SendCallback;
+import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
@@ -122,9 +124,21 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
 
     private void sendEvent(ShopHotEvent event) {
         try {
-            rocketMQTemplate.convertAndSend(EVENT_TOPIC, JSONUtil.toJsonStr(event));
+            // 异步发送：热榜统计属于旁路能力，不阻塞商铺查询/下单/支付主链路；发送失败仅记录日志由回调兜底
+            rocketMQTemplate.asyncSend(EVENT_TOPIC, JSONUtil.toJsonStr(event), new SendCallback() {
+                @Override
+                public void onSuccess(SendResult sendResult) {
+                    // 发送成功，无需处理
+                }
+
+                @Override
+                public void onException(Throwable e) {
+                    log.error("异步发送商家热榜事件失败 eventId={} shopId={} type={}",
+                            event.getEventId(), event.getShopId(), event.getEventType(), e);
+                }
+            });
         } catch (Exception e) {
-            // 热榜统计属于旁路能力，发送失败不影响主业务
+            // 生产者不可用等同步异常：同样只记录日志，不影响主业务
             log.error("发送商家热榜事件失败 event={}", event, e);
         }
     }
