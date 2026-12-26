@@ -14,11 +14,16 @@ import com.baomidou.mybatisplus.extension.service.IService;
  */
 public interface IVoucherOrderService extends IService<VoucherOrder> {
 
+    /**
+     * 秒杀下单入口：Lua 原子预占库存与购买资格，并把订单写入 Redis Stream（Outbox）。
+     */
     Result seckillVoucher(Long voucherId);
 
-    void createVoucherOrder(VoucherOrder voucherOrder);
-
-    void handleVoucherOrder(VoucherOrder voucherOrder);
+    /**
+     * 消费 RocketMQ 秒杀订单消息：幂等落库（扣减 DB 库存 + 保存订单）。
+     * 重复投递或用户已购买时直接忽略；DB 库存校验失败时回滚 Redis 预占。
+     */
+    void handleSeckillOrder(VoucherOrder voucherOrder);
 
     boolean payCallback(Long orderId);
 

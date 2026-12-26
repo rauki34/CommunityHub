@@ -13,4 +13,15 @@ import com.baomidou.mybatisplus.extension.service.IService;
  */
 public interface ISeckillVoucherService extends IService<SeckillVoucher> {
 
+    /**
+     * 扣减数据库库存（CAS：仅 stock > 0 时扣减），防止超卖。
+     * @return true 扣减成功；false 库存不足
+     */
+    boolean deductStock(Long voucherId);
+
+    /**
+     * 回补数据库库存（关单 / 退款时调用）。
+     * @return true 回补成功
+     */
+    boolean restoreStock(Long voucherId);
 }

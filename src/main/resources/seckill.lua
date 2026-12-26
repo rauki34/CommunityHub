@@ -20,18 +20,21 @@ if stock == nil then
     return -1
 end
 
-if (stock<= 0) then
-    --3.2.库存不足，返回1
-    return 1
-end
---3.3.判断用户是否下单
+--3.2.先判断用户是否已下单（即使库存已售罄，也应返回重复下单而不是库存不足）
 if(redis.call('sismember',orderKey,userId)==1) then
-    --3.4.存在，说明重复下单，返回2
+    --3.3.存在，说明重复下单，返回2
     return 2
+end
+
+if (stock<= 0) then
+    --3.4.库存不足，返回1
+    return 1
 end
 -- 3.5.扣库存 incrby stockKey -1
 redis.call('incrby',stockKey,-1)
 -- 3.6.下单(保存)用户 sadd orderKey userId
 redis.call('sadd',orderKey,userId)
--- 3.7. 发消息到消息队列中 XADD  stream.orders * k1 v1 k2 v2
+--3.7. 写入 Stream Outbox（与库存扣减、用户标记在同一脚本内原子执行）
 redis.call('xadd','stream.orders','*', 'userId',userId,'voucherId',voucherId,'id',orderId)
+--3.8. 返回 0 表示预占成功（脚本必须显式返回数字，避免把 XADD 的消息ID当作返回值）
+return 0
