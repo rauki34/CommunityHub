@@ -27,16 +27,16 @@
 
 ```mermaid
 flowchart LR
-    U[客户端] -->|POST /voucher-order/seckill/{id}| C[VoucherOrderController]
-    C --> S[VoucherOrderServiceImpl.seckillVoucher]
-    S -->|seckill.lua 原子预占库存/一人一单 + XADD| R[(Redis Stream stream.orders)]
-    R -->|消费者组读取，投递成功才 ACK| P[SeckillOutboxRelay]
-    P -->|同步投递| M[[RocketMQ seckill-order-topic]]
-    M -->|幂等落库，异常重试| L[SeckillVoucherListener]
-    L --> DB[(MySQL 库存 / 订单)]
-    L -->|延迟消息| T[[RocketMQ order-timeout-topic]]
-    T -->|到期未支付则条件关单| O[OrderTimeoutListener]
-    O -->|回补库存 + 释放 Redis 配额| DB
+    U["客户端"] -->|"POST /voucher-order/seckill/{id}"| C["VoucherOrderController"]
+    C --> S["VoucherOrderServiceImpl.seckillVoucher"]
+    S -->|"seckill.lua 原子预占库存/一人一单 + XADD"| R[("Redis Stream stream.orders")]
+    R -->|"消费者组读取，投递成功才 ACK"| P["SeckillOutboxRelay"]
+    P -->|"同步投递"| M[["RocketMQ seckill-order-topic"]]
+    M -->|"幂等落库，异常重试"| L["SeckillVoucherListener"]
+    L --> DB[("MySQL 库存 / 订单")]
+    L -->|"延迟消息"| T[["RocketMQ order-timeout-topic"]]
+    T -->|"到期未支付则条件关单"| O["OrderTimeoutListener"]
+    O -->|"回补库存 + 释放 Redis 配额"| DB
 ```
 
 目录结构：
