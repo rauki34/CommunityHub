@@ -147,4 +147,45 @@ class SeckillOutboxRelayTest {
                 .thenThrow(new RuntimeException("connection refused"));
         assertThrows(IllegalStateException.class, () -> relay.relayOnce());
     }
+
+    @Test
+    @DisplayName("Stream/消费者组被清空(NOGROUP)：重置并重建消费者组，下一轮恢复投递")
+    void relayOnce_noGroup_recreatesGroupAndRecovers() {
+        // 首次调用正常（消费者组已初始化）
+        stubReads(Collections.emptyList(), Collections.emptyList());
+        relay.relayOnce();
+        verify(streamOperations, times(1))
+                .createGroup(eq("stream.orders"), any(ReadOffset.class), eq("seckill-order-relay"));
+
+        // 模拟 stream.orders 被删除/flush：XREADGROUP 抛 NOGROUP
+        when(streamOperations.read(any(Consumer.class), any(StreamReadOptions.class), any(StreamOffset.class)))
+                .thenThrow(new RuntimeException(
+                        "ERR NOGROUP No such key 'stream.orders' or consumer group 'seckill-order-relay'"));
+
+        int relayed = relay.relayOnce();
+
+        assertEquals(0, relayed);
+        verify(streamOperations, times(2))
+                .createGroup(eq("stream.orders"), any(ReadOffset.class), eq("seckill-order-relay"));
+        verifyNoInteractions(rocketMQTemplate);
+
+        // 下一轮读取恢复：重建的消费者组从 0 开始重放流内消息
+        reset(streamOperations);
+        MapRecord<String, Object, Object> rec = mockRecord("9-0", validValues());
+        stubReads(Collections.singletonList(rec), Collections.emptyList());
+        when(streamOperations.acknowledge("stream.orders", "seckill-order-relay", "9-0")).thenReturn(1L);
+
+        assertEquals(1, relay.relayOnce());
+        verify(rocketMQTemplate).convertAndSend(eq("seckill-order-topic"), anyString());
+        verify(streamOperations).acknowledge("stream.orders", "seckill-order-relay", "9-0");
+    }
+
+    @Test
+    @DisplayName("非 NOGROUP 的读取异常向上抛出，交给调度层重试")
+    void relayOnce_otherReadError_propagates() {
+        when(streamOperations.read(any(Consumer.class), any(StreamReadOptions.class), any(StreamOffset.class)))
+                .thenThrow(new RuntimeException("redis connection refused"));
+        assertThrows(RuntimeException.class, () -> relay.relayOnce());
+        verifyNoInteractions(rocketMQTemplate);
+    }
 }
