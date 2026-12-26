@@ -1,0 +1,260 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="CommunityHub 压测计划" enabled="true">
+      <stringProp name="TestPlan.comments">商铺详情 / 热榜 / 秒杀 三阶段串行压测；每个请求带业务 JSON 断言并把业务结果写入 JTL responseMessage</stringProp>
+      <boolProp name="TestPlan.functional_mode">false</boolProp>
+      <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
+      <boolProp name="TestPlan.serialize_threadgroups">true</boolProp>
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+        <collectionProp name="Arguments.arguments"/>
+      </elementProp>
+      <stringProp name="TestPlan.user_define_classpath"></stringProp>
+    </TestPlan>
+    <hashTree>
+<ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="TG1 商铺详情 GET /shop/1 (32线程x200次)" enabled="true">
+  <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+  <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">200</stringProp>
+  </elementProp>
+  <stringProp name="ThreadGroup.num_threads">32</stringProp>
+  <stringProp name="ThreadGroup.ramp_time">3</stringProp>
+  <boolProp name="ThreadGroup.scheduler">false</boolProp>
+  <stringProp name="ThreadGroup.duration"></stringProp>
+  <stringProp name="ThreadGroup.delay"></stringProp>
+  <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+</ThreadGroup>
+<hashTree>
+<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET /shop/1" enabled="true">
+  <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp>
+  <stringProp name="HTTPSampler.port">8081</stringProp>
+  <stringProp name="HTTPSampler.protocol">http</stringProp>
+  <stringProp name="HTTPSampler.contentEncoding">UTF-8</stringProp>
+  <stringProp name="HTTPSampler.path">/shop/1</stringProp>
+  <stringProp name="HTTPSampler.method">GET</stringProp>
+  <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+  <boolProp name="HTTPSampler.auto_redirects">false</boolProp>
+  <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+  <boolProp name="HTTPSampler.DO_MULTIPART_POST">false</boolProp>
+  <stringProp name="HTTPSampler.embedded_url_re"></stringProp>
+  <stringProp name="HTTPSampler.connect_timeout">5000</stringProp>
+  <stringProp name="HTTPSampler.response_timeout">10000</stringProp>
+</HTTPSamplerProxy>
+<hashTree/>
+<JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="业务响应断言(Groovy)" enabled="true">
+  <stringProp name="scriptLanguage">groovy</stringProp>
+  <stringProp name="parameters"></stringProp>
+  <stringProp name="filename"></stringProp>
+  <stringProp name="cacheKey">true</stringProp>
+  <stringProp name="script">
+def resp = prev.getResponseDataAsString()
+def label = prev.getSampleLabel()
+def obj = null
+try {
+    obj = new groovy.json.JsonSlurper().parseText(resp)
+} catch (Exception e) {
+    AssertionResult.setFailure(true)
+    AssertionResult.setFailureMessage('响应不是合法 JSON: ' + resp)
+}
+if (obj != null) {
+    if (obj.success == true) {
+        if (label.contains('seckill') &amp;&amp; obj.data == null) {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('success=true 但缺少订单号 data: ' + resp)
+        } else {
+            prev.setResponseMessage('BIZ_SUCCESS')
+        }
+    } else if (obj.success == false) {
+        def msg = obj.errorMsg == null ? 'UNKNOWN_ERROR' : obj.errorMsg.toString()
+        def allowed = ['库存不足', '不能重复下单', '操作过于频繁，请稍后再试', '秒杀券不存在']
+        if (allowed.contains(msg)) {
+            prev.setResponseMessage(msg)
+        } else {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('非预期业务失败: ' + msg + ' resp=' + resp)
+        }
+    } else {
+        AssertionResult.setFailure(true)
+        AssertionResult.setFailureMessage('响应缺少 success 字段: ' + resp)
+    }
+}
+</stringProp>
+</JSR223Assertion>
+<hashTree/>
+<HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="X-Forwarded-For 随机客户端IP(避免单IP限流)" enabled="true">
+  <collectionProp name="HeaderManager.headers">
+    <elementProp name="" elementType="Header">
+      <stringProp name="Header.name">X-Forwarded-For</stringProp>
+      <stringProp name="Header.value">${__Random(1,254)}.${__Random(1,254)}.${__Random(1,254)}.${__Random(1,254)}</stringProp>
+    </elementProp>
+  </collectionProp>
+</HeaderManager>
+<hashTree/>
+</hashTree>
+<ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="TG2 热榜查询 GET /shop/hot/rank (32线程x200次)" enabled="true">
+  <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+  <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">200</stringProp>
+  </elementProp>
+  <stringProp name="ThreadGroup.num_threads">32</stringProp>
+  <stringProp name="ThreadGroup.ramp_time">3</stringProp>
+  <boolProp name="ThreadGroup.scheduler">false</boolProp>
+  <stringProp name="ThreadGroup.duration"></stringProp>
+  <stringProp name="ThreadGroup.delay"></stringProp>
+  <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+</ThreadGroup>
+<hashTree>
+<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET /shop/hot/rank?limit=10" enabled="true">
+  <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp>
+  <stringProp name="HTTPSampler.port">8081</stringProp>
+  <stringProp name="HTTPSampler.protocol">http</stringProp>
+  <stringProp name="HTTPSampler.contentEncoding">UTF-8</stringProp>
+  <stringProp name="HTTPSampler.path">/shop/hot/rank?limit=10</stringProp>
+  <stringProp name="HTTPSampler.method">GET</stringProp>
+  <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+  <boolProp name="HTTPSampler.auto_redirects">false</boolProp>
+  <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+  <boolProp name="HTTPSampler.DO_MULTIPART_POST">false</boolProp>
+  <stringProp name="HTTPSampler.embedded_url_re"></stringProp>
+  <stringProp name="HTTPSampler.connect_timeout">5000</stringProp>
+  <stringProp name="HTTPSampler.response_timeout">10000</stringProp>
+</HTTPSamplerProxy>
+<hashTree/>
+<JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="业务响应断言(Groovy)" enabled="true">
+  <stringProp name="scriptLanguage">groovy</stringProp>
+  <stringProp name="parameters"></stringProp>
+  <stringProp name="filename"></stringProp>
+  <stringProp name="cacheKey">true</stringProp>
+  <stringProp name="script">
+def resp = prev.getResponseDataAsString()
+def label = prev.getSampleLabel()
+def obj = null
+try {
+    obj = new groovy.json.JsonSlurper().parseText(resp)
+} catch (Exception e) {
+    AssertionResult.setFailure(true)
+    AssertionResult.setFailureMessage('响应不是合法 JSON: ' + resp)
+}
+if (obj != null) {
+    if (obj.success == true) {
+        if (label.contains('seckill') &amp;&amp; obj.data == null) {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('success=true 但缺少订单号 data: ' + resp)
+        } else {
+            prev.setResponseMessage('BIZ_SUCCESS')
+        }
+    } else if (obj.success == false) {
+        def msg = obj.errorMsg == null ? 'UNKNOWN_ERROR' : obj.errorMsg.toString()
+        def allowed = ['库存不足', '不能重复下单', '操作过于频繁，请稍后再试', '秒杀券不存在']
+        if (allowed.contains(msg)) {
+            prev.setResponseMessage(msg)
+        } else {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('非预期业务失败: ' + msg + ' resp=' + resp)
+        }
+    } else {
+        AssertionResult.setFailure(true)
+        AssertionResult.setFailureMessage('响应缺少 success 字段: ' + resp)
+    }
+}
+</stringProp>
+</JSR223Assertion>
+<hashTree/>
+</hashTree>
+<ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="TG3 秒杀下单 POST /voucher-order/seckill/888 (150线程x10次)" enabled="true">
+  <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+  <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller" enabled="true">
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">10</stringProp>
+  </elementProp>
+  <stringProp name="ThreadGroup.num_threads">150</stringProp>
+  <stringProp name="ThreadGroup.ramp_time">2</stringProp>
+  <boolProp name="ThreadGroup.scheduler">false</boolProp>
+  <stringProp name="ThreadGroup.duration"></stringProp>
+  <stringProp name="ThreadGroup.delay"></stringProp>
+  <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
+</ThreadGroup>
+<hashTree>
+<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="POST /voucher-order/seckill/888" enabled="true">
+  <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp>
+  <stringProp name="HTTPSampler.port">8081</stringProp>
+  <stringProp name="HTTPSampler.protocol">http</stringProp>
+  <stringProp name="HTTPSampler.contentEncoding">UTF-8</stringProp>
+  <stringProp name="HTTPSampler.path">/voucher-order/seckill/888</stringProp>
+  <stringProp name="HTTPSampler.method">POST</stringProp>
+  <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+  <boolProp name="HTTPSampler.auto_redirects">false</boolProp>
+  <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+  <boolProp name="HTTPSampler.DO_MULTIPART_POST">false</boolProp>
+  <stringProp name="HTTPSampler.embedded_url_re"></stringProp>
+  <stringProp name="HTTPSampler.connect_timeout">5000</stringProp>
+  <stringProp name="HTTPSampler.response_timeout">10000</stringProp>
+</HTTPSamplerProxy>
+<hashTree/>
+<JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="业务响应断言(Groovy)" enabled="true">
+  <stringProp name="scriptLanguage">groovy</stringProp>
+  <stringProp name="parameters"></stringProp>
+  <stringProp name="filename"></stringProp>
+  <stringProp name="cacheKey">true</stringProp>
+  <stringProp name="script">
+def resp = prev.getResponseDataAsString()
+def label = prev.getSampleLabel()
+def obj = null
+try {
+    obj = new groovy.json.JsonSlurper().parseText(resp)
+} catch (Exception e) {
+    AssertionResult.setFailure(true)
+    AssertionResult.setFailureMessage('响应不是合法 JSON: ' + resp)
+}
+if (obj != null) {
+    if (obj.success == true) {
+        if (label.contains('seckill') &amp;&amp; obj.data == null) {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('success=true 但缺少订单号 data: ' + resp)
+        } else {
+            prev.setResponseMessage('BIZ_SUCCESS')
+        }
+    } else if (obj.success == false) {
+        def msg = obj.errorMsg == null ? 'UNKNOWN_ERROR' : obj.errorMsg.toString()
+        def allowed = ['库存不足', '不能重复下单', '操作过于频繁，请稍后再试', '秒杀券不存在']
+        if (allowed.contains(msg)) {
+            prev.setResponseMessage(msg)
+        } else {
+            AssertionResult.setFailure(true)
+            AssertionResult.setFailureMessage('非预期业务失败: ' + msg + ' resp=' + resp)
+        }
+    } else {
+        AssertionResult.setFailure(true)
+        AssertionResult.setFailureMessage('响应缺少 success 字段: ' + resp)
+    }
+}
+</stringProp>
+</JSR223Assertion>
+<hashTree/>
+<HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="HTTP Header Manager (Authorization)" enabled="true">
+  <collectionProp name="HeaderManager.headers">
+    <elementProp name="" elementType="Header">
+      <stringProp name="Header.name">Authorization</stringProp>
+      <stringProp name="Header.value">${token}</stringProp>
+    </elementProp>
+  </collectionProp>
+</HeaderManager>
+<hashTree/>
+<CSVDataSet guiclass="TestBeanGUI" testclass="CSVDataSet" testname="CSV Data Set Config (tokens.csv)" enabled="true">
+  <stringProp name="filename">${__P(tokens.csv,loadtest/tokens.csv)}</stringProp>
+  <stringProp name="fileEncoding">UTF-8</stringProp>
+  <stringProp name="variableNames">token</stringProp>
+  <boolProp name="ignoreFirstLine">false</boolProp>
+  <stringProp name="delimiter">,</stringProp>
+  <boolProp name="quotedData">false</boolProp>
+  <boolProp name="recycle">true</boolProp>
+  <boolProp name="stopThread">false</boolProp>
+  <stringProp name="shareMode">shareMode.all</stringProp>
+</CSVDataSet>
+<hashTree/>
+</hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>

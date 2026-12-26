@@ -5,3 +5,5 @@ target/
 *.log
 src/test/java/com/hmdp/tokens.txt
 .workbuddy/
+loadtest/result*.jtl
+loadtest/report/
