@@ -4,3 +4,4 @@ target/
 .vscode/
 *.log
 src/test/java/com/hmdp/tokens.txt
+.workbuddy/
