@@ -18,6 +18,10 @@ hmdp:
     delay-delete-ms: 50
   seckill:
     outbox-relay-interval-ms: 600000
+  hot:
+    window-seconds: 300
+    bucket-seconds: 60
+    snapshot-interval-ms: 3600000
 logging:
   level:
     com.hmdp: warn

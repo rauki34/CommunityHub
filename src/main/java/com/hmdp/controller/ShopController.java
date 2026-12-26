@@ -7,7 +7,9 @@ import com.hmdp.annotation.RateLimiter;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
 import com.hmdp.service.IShopService;
+import com.hmdp.service.ShopHotRankService;
 import com.hmdp.utils.SystemConstants;
+import com.hmdp.utils.UserHolder;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.Resource;
@@ -27,6 +29,9 @@ public class ShopController {
     @Resource
     public IShopService shopService;
 
+    @Resource
+    private ShopHotRankService shopHotRankService;
+
     /**
      * 根据id查询商铺信息
      *
@@ -36,7 +41,20 @@ public class ShopController {
     @RateLimiter(key = "shop:query", windowSeconds = 1, count = 20, dimension = "ip")
     @GetMapping("/{id}")
     public Result queryShopById(@PathVariable("id") Long id) throws InterruptedException {
-        return shopService.queryById(id);
+        Result result = shopService.queryById(id);
+        if (Boolean.TRUE.equals(result.getSuccess())) {
+            Long userId = UserHolder.getUser() == null ? null : UserHolder.getUser().getId();
+            shopHotRankService.recordView(id, userId);
+        }
+        return result;
+    }
+
+    /**
+     * 商家热榜 Top N（滑动时间窗口加权热度，读取 Redis 快照，缺失时由 DB 事件兜底重建）
+     */
+    @GetMapping("/hot/rank")
+    public Result queryHotRank(@RequestParam(value = "limit", defaultValue = "10") Integer limit) {
+        return Result.ok(shopHotRankService.queryRank(limit == null ? 10 : limit));
     }
 
     /**
