@@ -60,12 +60,36 @@ public class SeckillOutboxRelay {
      */
     public int relayOnce() {
         ensureGroup();
-        int relayed = 0;
-        // 1. 未投递过的新消息（>）
-        relayed += drain(StreamOffset.create(STREAM_KEY, ReadOffset.lastConsumed()));
-        // 2. 已读取但投递失败、未 ACK 的 pending 消息（0 表示读取当前消费者的 pending-list）
-        relayed += drain(StreamOffset.create(STREAM_KEY, ReadOffset.from("0")));
-        return relayed;
+        try {
+            int relayed = 0;
+            // 1. 未投递过的新消息（>）
+            relayed += drain(StreamOffset.create(STREAM_KEY, ReadOffset.lastConsumed()));
+            // 2. 已读取但投递失败、未 ACK 的 pending 消息（0 表示读取当前消费者的 pending-list）
+            relayed += drain(StreamOffset.create(STREAM_KEY, ReadOffset.from("0")));
+            return relayed;
+        } catch (RuntimeException e) {
+            if (isNoGroup(e)) {
+                // Stream 被删除/清空或 Redis 被 flush 后消费者组丢失：
+                // 重置标记并重建消费者组（从 0 开始，重放流内未消费消息），下一轮即可恢复投递
+                log.warn("秒杀 Outbox 消费者组丢失(NOGROUP)，重建消费者组并重放流内消息");
+                groupReady = false;
+                ensureGroup();
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    private boolean isNoGroup(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null && msg.contains("NOGROUP")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private int drain(StreamOffset<String> offset) {
