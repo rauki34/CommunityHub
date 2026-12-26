@@ -26,8 +26,9 @@ class SeckillVoucherListenerTest {
     private SeckillVoucherListener listener;
 
     @Test
-    @DisplayName("监听器：解析消息后调用幂等落库，并发送超时关单延迟消息")
+    @DisplayName("监听器：解析消息后调用幂等落库，并按支付超时时间计算延迟级别发送关单延迟消息")
     void onMessage_handlesOrderAndSendsDelayMessage() {
+        when(voucherOrderService.timeoutDelayLevel()).thenReturn(15);
         String msg = "{\"id\":2001,\"userId\":7,\"voucherId\":10}";
 
         listener.onMessage(msg);
@@ -37,7 +38,7 @@ class SeckillVoucherListenerTest {
         assertEquals(2001L, captor.getValue().getId());
         assertEquals(7L, captor.getValue().getUserId());
         assertEquals(10L, captor.getValue().getVoucherId());
-        verify(rocketMQTemplate).syncSend(eq("order-timeout-topic"), any(), eq(3000L), eq(5));
+        verify(rocketMQTemplate).syncSend(eq("order-timeout-topic"), any(), eq(3000L), eq(15));
     }
 
     @Test

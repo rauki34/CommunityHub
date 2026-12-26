@@ -26,8 +26,6 @@ public class SeckillVoucherListener implements RocketMQListener<String> {
 
     public static final String ORDER_TIMEOUT_TOPIC = "order-timeout-topic";
     private static final int SEND_TIMEOUT_MS = 3000;
-    /** RocketMQ 延迟级别 5 = 1 分钟 */
-    private static final int TIMEOUT_DELAY_LEVEL = 5;
 
     @Resource
     private VoucherOrderServiceImpl voucherOrderService;
@@ -41,12 +39,12 @@ public class SeckillVoucherListener implements RocketMQListener<String> {
         log.info("RocketMQ 秒杀订单消费: {}", voucherOrder);
         // 幂等落库；失败抛出异常，交给 RocketMQ 重试
         voucherOrderService.handleSeckillOrder(voucherOrder);
-        // 发送 RocketMQ 延迟消息：到期后检查订单是否仍未支付
+        // 发送 RocketMQ 延迟消息：延迟级别按订单支付超时时间计算，到期后检查订单是否仍未支付
         rocketMQTemplate.syncSend(
                 ORDER_TIMEOUT_TOPIC,
                 MessageBuilder.withPayload(String.valueOf(voucherOrder.getId())).build(),
                 SEND_TIMEOUT_MS,
-                TIMEOUT_DELAY_LEVEL
+                voucherOrderService.timeoutDelayLevel()
         );
     }
 }

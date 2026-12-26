@@ -154,6 +154,8 @@ class VoucherOrderSeckillTest {
         VoucherOrder saved = captor.getValue();
         assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, saved.getStatus());
         assertNotNull(saved.getCreateTime());
+        assertNotNull(saved.getExpireTime());
+        assertEquals(saved.getCreateTime().plusMinutes(15), saved.getExpireTime());
         assertNotNull(saved.getUpdateTime());
         verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
     }

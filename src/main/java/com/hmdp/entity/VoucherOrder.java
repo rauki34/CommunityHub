@@ -58,6 +58,11 @@ public class VoucherOrder implements Serializable {
     private LocalDateTime createTime;
 
     /**
+     * 支付截止时间（订单快照，超时未支付则关单并释放库存）
+     */
+    private LocalDateTime expireTime;
+
+    /**
      * 支付时间
      */
     private LocalDateTime payTime;

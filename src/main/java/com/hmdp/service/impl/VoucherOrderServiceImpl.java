@@ -10,9 +10,11 @@ import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,6 +22,7 @@ import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * <p>
@@ -38,6 +41,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     public static final int ORDER_STATUS_CANCELED = 4;
     public static final String SECKILL_STOCK_KEY = "seckill:stock:";
     public static final String SECKILL_ORDER_KEY = "seckill:order:";
+
+    /** RocketMQ 延迟级别对应的延迟秒数（下标即 delayLevel） */
+    private static final long[] DELAY_LEVEL_SECONDS = {
+            0, 1, 5, 10, 30, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 1200, 1800, 3600, 7200
+    };
+
+    /** 订单支付超时时间（分钟），下单时写入订单快照 expire_time */
+    @Value("${hmdp.order.pay-timeout-minutes:15}")
+    private long payTimeoutMinutes = 15L;
+
+    /** DB 兜底扫描每次最多处理的订单数 */
+    @Value("${hmdp.order.scan-batch-size:200}")
+    private int scanBatchSize = 200;
 
     @Resource
     private ISeckillVoucherService seckillVoucherService;
@@ -58,6 +74,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      */
     private static final DefaultRedisScript<Long> ROLLBACK_SCRIPT;
 
+    /**
+     * 关单释放秒杀配额脚本：库存 key 存在时回补 Redis 库存并移除用户购买标记
+     */
+    private static final DefaultRedisScript<Long> RELEASE_SCRIPT;
+
     static {
         SECKILL_SCRIPT = new DefaultRedisScript<>();
         SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
@@ -66,6 +87,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         ROLLBACK_SCRIPT = new DefaultRedisScript<>();
         ROLLBACK_SCRIPT.setLocation(new ClassPathResource("seckill_rollback.lua"));
         ROLLBACK_SCRIPT.setResultType(Long.class);
+
+        RELEASE_SCRIPT = new DefaultRedisScript<>();
+        RELEASE_SCRIPT.setLocation(new ClassPathResource("seckill_release.lua"));
+        RELEASE_SCRIPT.setResultType(Long.class);
     }
 
     @Override
@@ -136,12 +161,30 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             rollbackReservation(voucherOrder.getVoucherId(), voucherOrder.getUserId());
             return;
         }
-        // 4.保存订单（状态：未支付）
+        // 4.保存订单（状态：未支付，并落支付截止时间快照）
         LocalDateTime now = LocalDateTime.now();
         voucherOrder.setStatus(ORDER_STATUS_UNPAID);
         voucherOrder.setCreateTime(now);
+        voucherOrder.setExpireTime(now.plusMinutes(payTimeoutMinutes));
         voucherOrder.setUpdateTime(now);
         save(voucherOrder);
+    }
+
+    /**
+     * 根据支付超时时间计算 RocketMQ 延迟级别：取第一个不短于超时时间的延迟档位。
+     */
+    public int timeoutDelayLevel() {
+        long targetSeconds = Math.max(1L, payTimeoutMinutes * 60L);
+        for (int level = 1; level < DELAY_LEVEL_SECONDS.length; level++) {
+            if (DELAY_LEVEL_SECONDS[level] >= targetSeconds) {
+                return level;
+            }
+        }
+        return DELAY_LEVEL_SECONDS.length - 1;
+    }
+
+    public long getPayTimeoutMinutes() {
+        return payTimeoutMinutes;
     }
 
     /**
@@ -156,25 +199,31 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }
 
     /**
-     * 支付回调：使用乐观锁确保只有“未支付”订单能流转为“已支付”。
+     * 支付回调：条件更新（状态为未支付 且 未过支付截止时间）保证
+     * 与超时关单并发时只有一方成功；已关单/已过期/已支付都会失败。
      */
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean payCallback(Long orderId) {
         if (orderId == null) {
             return false;
         }
+        LocalDateTime now = LocalDateTime.now();
         return update()
                 .eq("id", orderId)
                 .eq("status", ORDER_STATUS_UNPAID)
+                .gt("expire_time", now)
                 .set("status", ORDER_STATUS_PAID)
-                .set("pay_time", LocalDateTime.now())
+                .set("pay_time", now)
+                .set("update_time", now)
                 .update();
     }
 
     /**
-     * 超时关单：使用乐观锁确保只有“未支付”订单能流转为“已取消”，
-     * 关单成功后再释放被占用的库存。
+     * 超时关单：条件更新（状态为未支付 且 已到支付截止时间）保证不重复关单、不误关已支付订单；
+     * 关单成功后回补数据库库存，并释放 Redis 中的秒杀预占（库存 + 用户购买标记），让释放的额度可被重新购买。
      */
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean closeTimeoutOrder(Long orderId) {
         if (orderId == null) {
@@ -184,14 +233,74 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if (order == null || order.getStatus() == null || order.getStatus() != ORDER_STATUS_UNPAID) {
             return false;
         }
+        LocalDateTime now = LocalDateTime.now();
         boolean updated = update()
                 .eq("id", orderId)
                 .eq("status", ORDER_STATUS_UNPAID)
+                .le("expire_time", now)
                 .set("status", ORDER_STATUS_CANCELED)
+                .set("update_time", now)
                 .update();
         if (updated) {
             seckillVoucherService.restoreStock(order.getVoucherId());
+            releaseSeckillQuota(order.getVoucherId(), order.getUserId());
         }
         return updated;
+    }
+
+    /**
+     * DB 兜底扫描：定时关闭已过期但仍为未支付的订单（防止 MQ 延迟消息丢失导致订单一直挂起）。
+     */
+    @Scheduled(fixedDelayString = "${hmdp.order.scan-interval-ms:60000}")
+    public void scanExpiredOrders() {
+        try {
+            int closed = closeExpiredOrders();
+            if (closed > 0) {
+                log.info("DB 兜底关单完成，本轮关闭 {} 笔超时订单", closed);
+            }
+        } catch (Exception e) {
+            log.error("DB 兜底扫描超时订单异常", e);
+        }
+    }
+
+    /**
+     * 扫描并关闭一批超时未支付订单（供定时任务与测试调用）。
+     * @return 实际关闭的订单数
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public int closeExpiredOrders() {
+        LocalDateTime now = LocalDateTime.now();
+        List<VoucherOrder> expired = query()
+                .eq("status", ORDER_STATUS_UNPAID)
+                .le("expire_time", now)
+                .orderByAsc("expire_time")
+                .last("limit " + scanBatchSize)
+                .list();
+        int closed = 0;
+        for (VoucherOrder order : expired) {
+            if (closeTimeoutOrder(order.getId())) {
+                closed++;
+            }
+        }
+        return closed;
+    }
+
+    /**
+     * 关单后释放 Redis 秒杀预占：库存 +1 并移除用户购买标记（仅库存 key 存在时执行）。
+     */
+    public void releaseSeckillQuota(Long voucherId, Long userId) {
+        if (voucherId == null || userId == null) {
+            return;
+        }
+        try {
+            stringRedisTemplate.execute(
+                    RELEASE_SCRIPT,
+                    Arrays.asList(SECKILL_STOCK_KEY + voucherId, SECKILL_ORDER_KEY + voucherId),
+                    String.valueOf(userId)
+            );
+        } catch (Exception e) {
+            // Redis 异常不影响关单结果；DB 兜底扫描不会重复关单，库存以 DB 为准
+            log.error("释放 Redis 秒杀预占失败 voucherId={} userId={}", voucherId, userId, e);
+        }
     }
 }
