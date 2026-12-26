@@ -58,3 +58,17 @@ CREATE TABLE tb_shop (
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+DROP TABLE IF EXISTS tb_shop_hot_event;
+CREATE TABLE tb_shop_hot_event (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event_id VARCHAR(64) NOT NULL,
+    shop_id BIGINT NOT NULL,
+    user_id BIGINT NULL,
+    event_type VARCHAR(16) NOT NULL,
+    event_time BIGINT NOT NULL,
+    create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uk_event_id UNIQUE (event_id)
+);
+CREATE INDEX idx_hot_event_time ON tb_shop_hot_event (event_time);
+
