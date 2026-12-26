@@ -1,6 +1,8 @@
 package com.hmdp.utils;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.SendCallback;
+import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -66,8 +68,20 @@ public class ShopCacheInvalidator {
         }
         shopLocalCache.evict(shopId);
         try {
-            // 广播所有节点（含本机）失效本地缓存并删除 Redis
-            rocketMQTemplate.convertAndSend(CACHE_DELETE_TOPIC, String.valueOf(shopId));
+            // 异步广播所有节点（含本机）失效本地缓存并删除 Redis，不阻塞更新请求/事务提交
+            rocketMQTemplate.asyncSend(CACHE_DELETE_TOPIC, String.valueOf(shopId), new SendCallback() {
+                @Override
+                public void onSuccess(SendResult sendResult) {
+                    // 发送成功，各节点由消费者失效本地缓存并删除 Redis
+                }
+
+                @Override
+                public void onException(Throwable e) {
+                    // 异步投递失败：降级直接删除本机 Redis 缓存（仍有延迟双删兜底）
+                    log.error("异步广播缓存失效消息失败，降级为直接删除 Redis 缓存，shopId={}", shopId, e);
+                    deleteRedisQuietly(shopId);
+                }
+            });
         } catch (Exception e) {
             // MQ 不可用时至少保证本机 Redis 缓存被删掉，避免读到旧值
             log.error("广播缓存失效消息失败，降级为直接删除 Redis 缓存，shopId={}", shopId, e);
