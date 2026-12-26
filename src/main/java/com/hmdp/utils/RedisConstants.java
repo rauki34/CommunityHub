@@ -10,6 +10,8 @@ public class RedisConstants {
 
     public static final Long CACHE_SHOP_TTL = 30L;
     public static final String CACHE_SHOP_KEY = "cache:shop:";
+    /** 多级缓存 L1（本地 Caffeine）的逻辑过期时间（秒） */
+    public static final Long LOCAL_CACHE_SHOP_TTL = 30L;
 
     public static final String LOCK_SHOP_KEY = "lock:shop:";
     public static final Long LOCK_SHOP_TTL = 10L;

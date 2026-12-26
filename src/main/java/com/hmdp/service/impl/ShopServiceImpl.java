@@ -14,6 +14,8 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.RedisConstants;
 import com.hmdp.utils.RedisData;
+import com.hmdp.utils.ShopCacheInvalidator;
+import com.hmdp.utils.ShopLocalCache;
 import com.hmdp.utils.SystemConstants;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
@@ -59,28 +61,29 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
     @Resource
     private RocketMQTemplate rocketMQTemplate;
+
+    @Resource
+    private ShopLocalCache shopLocalCache;
+
+    @Resource
+    private ShopCacheInvalidator shopCacheInvalidator;
+
     @Override
     public Result queryById(Long id){
-        /*缓存穿透
-        //Shop shop = queryWithPassThrough(id);
-        //Shop shop = clientClient
-               // .queryWithPassThrough(RedisConstants.CACHE_SHOP_KEY, id, Shop.class, this::getById, RedisConstants.CACHE_SHOP_TTL, TimeUnit.MINUTES);
-
-        //互斥锁解决缓存击穿
-//        Shop shop = queryWithMutex(id);
-//        if(shop==null){
-//            return Result.fail("店铺不存在！");
-//        }
-         */
-
-        //用逻辑过期解决缓存击穿
-        // Shop shop = queryWithLogicalExpire(id);
+        // L1 本地缓存（Caffeine），未命中再走 Redis（L2）
+        Shop local = shopLocalCache.get(id);
+        if (local != null) {
+            return Result.ok(local);
+        }
+        // 用逻辑过期解决缓存击穿
         Shop shop = clientClient.
                 queryWithLogicalExpire(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
         if(shop==null){
 
             return Result.fail("店铺不存在！");
         }
+        // 回填 L1 本地缓存（逻辑过期时间短于 Redis，写后更新通过失效广播清理）
+        shopLocalCache.put(id, shop, LOCAL_CACHE_SHOP_TTL, TimeUnit.SECONDS);
         return Result.ok(shop);
 
     }
@@ -244,13 +247,8 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         }
         //1.先修改数据库
         updateById(shop);
-        //2.删除缓存，删除失败时通过 RocketMQ 补偿重试
-        try {
-            stringRedisTemplate.delete(CACHE_SHOP_KEY + shop.getId());
-        } catch (Exception e) {
-            log.error("删除缓存失败，发送 RocketMQ 补偿消息，shopId={}", shop.getId(), e);
-            rocketMQTemplate.convertAndSend("cache-delete-topic", String.valueOf(shop.getId()));
-        }
+        //2.一致性保障：本地缓存立即失效 + MQ 广播各节点失效 + 延迟双删，MQ 异常时降级直接删 Redis
+        shopCacheInvalidator.invalidate(shop.getId());
         return Result.ok();
     }
 
