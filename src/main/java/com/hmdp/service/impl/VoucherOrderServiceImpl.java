@@ -38,7 +38,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     public static final int ORDER_STATUS_UNPAID = 1;
     public static final int ORDER_STATUS_PAID = 2;
+    public static final int ORDER_STATUS_USED = 3;
     public static final int ORDER_STATUS_CANCELED = 4;
+    /** 占用一人一单名额 */
+    public static final int ACTIVE_FLAG_OCCUPIED = 1;
     public static final String SECKILL_STOCK_KEY = "seckill:stock:";
     public static final String SECKILL_ORDER_KEY = "seckill:order:";
 
@@ -128,29 +131,36 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      * 消费秒杀订单消息并落库。
      * 幂等保障：
      * 1. 订单号已存在 → 重复投递，直接忽略；
-     * 2. 同一用户已购买该券 → 忽略；
-     * 3. 数据库 (user_id, voucher_id) 唯一索引 + 事务兜底，异常回滚后由 MQ 重试，重试时命中 1 或 2。
+     * 2. 同一用户已有该券的活跃订单（未支付/已支付/已核销且 active_flag=1）→ 释放本次 Redis 预占后忽略；
+     * 3. 数据库 (user_id, voucher_id, active_flag) 唯一索引 + 事务兜底，异常回滚后由 MQ 重试，重试时命中 1 或 2。
+     *
+     * @return true 表示本次新落库；false 表示重复/无效消息被忽略
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void handleSeckillOrder(VoucherOrder voucherOrder) {
+    public boolean handleSeckillOrder(VoucherOrder voucherOrder) {
         if (voucherOrder == null || voucherOrder.getId() == null
                 || voucherOrder.getUserId() == null || voucherOrder.getVoucherId() == null) {
             log.error("秒杀订单消息缺少必要字段，忽略: {}", voucherOrder);
-            return;
+            return false;
         }
         // 1.幂等：订单号已落库（重复投递）
         if (getById(voucherOrder.getId()) != null) {
             log.info("秒杀订单已存在，忽略重复消息 orderId={}", voucherOrder.getId());
-            return;
+            return false;
         }
-        // 2.一人一单：数据库兜底校验
+        // 2.一人一单：只统计有效订单；已取消订单 active_flag=NULL 不占名额，允许超时关单后再次购买
         int count = query().eq("user_id", voucherOrder.getUserId())
-                .eq("voucher_id", voucherOrder.getVoucherId()).count();
+                .eq("voucher_id", voucherOrder.getVoucherId())
+                .in("status", ORDER_STATUS_UNPAID, ORDER_STATUS_PAID, ORDER_STATUS_USED)
+                .eq("active_flag", ACTIVE_FLAG_OCCUPIED)
+                .count();
         if (count > 0) {
-            log.warn("用户已购买过该秒杀券，忽略重复消息 userId={} voucherId={}",
+            log.warn("用户已有该秒杀券的有效订单，释放本次预占并忽略消息 userId={} voucherId={}",
                     voucherOrder.getUserId(), voucherOrder.getVoucherId());
-            return;
+            // 避免 Lua 已扣减的 Redis 库存与购买标记被白扣
+            rollbackReservation(voucherOrder.getVoucherId(), voucherOrder.getUserId());
+            return false;
         }
         // 3.扣减数据库库存（CAS：stock > 0 才扣减，防止超卖）
         boolean stockUpdated = seckillVoucherService.deductStock(voucherOrder.getVoucherId());
@@ -159,15 +169,20 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             log.error("数据库库存不足，回滚 Redis 预占 voucherId={} userId={}",
                     voucherOrder.getVoucherId(), voucherOrder.getUserId());
             rollbackReservation(voucherOrder.getVoucherId(), voucherOrder.getUserId());
-            return;
+            return false;
         }
         // 4.保存订单（状态：未支付，并落支付截止时间快照）
         LocalDateTime now = LocalDateTime.now();
         voucherOrder.setStatus(ORDER_STATUS_UNPAID);
+        voucherOrder.setActiveFlag(ACTIVE_FLAG_OCCUPIED);
         voucherOrder.setCreateTime(now);
         voucherOrder.setExpireTime(now.plusMinutes(payTimeoutMinutes));
         voucherOrder.setUpdateTime(now);
-        save(voucherOrder);
+        if (!save(voucherOrder)) {
+            // 保存失败抛异常回滚事务（含 DB 库存扣减），交给 MQ 重试
+            throw new IllegalStateException("秒杀订单保存失败 orderId=" + voucherOrder.getId());
+        }
+        return true;
     }
 
     /**
@@ -239,6 +254,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .eq("status", ORDER_STATUS_UNPAID)
                 .le("expire_time", now)
                 .set("status", ORDER_STATUS_CANCELED)
+                // 释放一人一单名额（唯一索引允许多个 active_flag=NULL），允许用户再次购买
+                .set("active_flag", null)
                 .set("update_time", now)
                 .update();
         if (updated) {

@@ -2,11 +2,12 @@
 -- KEYS[1] 限流 key
 -- ARGV[1] 窗口大小（秒）
 -- ARGV[2] 窗口内最大请求数
--- ARGV[3] 当前时间戳（毫秒）
+-- 时间戳在 Redis 内通过 TIME 获取，避免多实例应用时钟漂移导致窗口错乱
 local key = KEYS[1]
 local window = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
+local redisTime = redis.call('time')
+local now = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
 
 -- 移除窗口外的时间戳
 redis.call('zremrangebyscore', key, 0, now - window * 1000)

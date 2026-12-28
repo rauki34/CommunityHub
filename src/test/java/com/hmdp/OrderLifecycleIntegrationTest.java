@@ -108,11 +108,12 @@ class OrderLifecycleIntegrationTest {
         order.setUserId(1L);
         order.setVoucherId(501L);
 
-        voucherOrderService.handleSeckillOrder(order);
+        assertTrue(voucherOrderService.handleSeckillOrder(order));
 
         VoucherOrder saved = voucherOrderService.getById(1001L);
         assertNotNull(saved);
         assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, saved.getStatus());
+        assertEquals(VoucherOrderServiceImpl.ACTIVE_FLAG_OCCUPIED, saved.getActiveFlag());
         assertNotNull(saved.getCreateTime());
         assertNotNull(saved.getExpireTime());
         long diffSeconds = java.time.Duration.between(saved.getCreateTime(), saved.getExpireTime()).getSeconds();
@@ -267,6 +268,84 @@ class OrderLifecycleIntegrationTest {
             stringRedisTemplate.delete(stockKey);
             stringRedisTemplate.delete(orderKey);
         }
+    }
+
+    @Test
+    @DisplayName("同一用户：下单 → 超时关单释放名额 → 再次秒杀可成功落库第二单，旧单释放 active_flag")
+    void sameUser_canBuyAgainAfterTimeoutClose() {
+        createSeckillVoucher(510L, 2);
+
+        VoucherOrder first = new VoucherOrder();
+        first.setId(1020L);
+        first.setUserId(20L);
+        first.setVoucherId(510L);
+        assertTrue(voucherOrderService.handleSeckillOrder(first));
+        assertEquals(1, stockOf(510L));
+        VoucherOrder savedFirst = voucherOrderService.getById(1020L);
+        assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, savedFirst.getStatus());
+        assertEquals(VoucherOrderServiceImpl.ACTIVE_FLAG_OCCUPIED, savedFirst.getActiveFlag());
+
+        // 让首单到期并关单：状态=已取消、active_flag 置 NULL、DB 库存回补
+        jdbcTemplate.update("UPDATE tb_voucher_order SET expire_time = ? WHERE id = ?",
+                LocalDateTime.now().minusSeconds(1), 1020L);
+        assertTrue(voucherOrderService.closeTimeoutOrder(1020L));
+        savedFirst = voucherOrderService.getById(1020L);
+        assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_CANCELED, savedFirst.getStatus());
+        assertNull(savedFirst.getActiveFlag());
+        assertEquals(2, stockOf(510L));
+
+        // 同一用户再次购买：Lua 预占通过、消费端判重放行、成功落库第二单
+        VoucherOrder second = new VoucherOrder();
+        second.setId(1021L);
+        second.setUserId(20L);
+        second.setVoucherId(510L);
+        assertTrue(voucherOrderService.handleSeckillOrder(second));
+
+        VoucherOrder savedSecond = voucherOrderService.getById(1021L);
+        assertNotNull(savedSecond);
+        assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, savedSecond.getStatus());
+        assertEquals(VoucherOrderServiceImpl.ACTIVE_FLAG_OCCUPIED, savedSecond.getActiveFlag());
+        assertEquals(1, stockOf(510L));
+        // 旧单仍保留历史记录
+        assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_CANCELED, voucherOrderService.getById(1020L).getStatus());
+    }
+
+    @Test
+    @DisplayName("重复消息幂等：同一订单消息重复消费不重复扣库存，第二次返回 false")
+    void duplicateMessage_doesNotDeductStockTwice() {
+        createSeckillVoucher(511L, 2);
+        VoucherOrder order = new VoucherOrder();
+        order.setId(1022L);
+        order.setUserId(21L);
+        order.setVoucherId(511L);
+
+        assertTrue(voucherOrderService.handleSeckillOrder(order));
+        assertFalse(voucherOrderService.handleSeckillOrder(order));
+
+        assertEquals(1, stockOf(511L));
+        Integer rows = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM tb_voucher_order WHERE user_id = 21 AND voucher_id = 511", Integer.class);
+        assertEquals(1, rows);
+    }
+
+    @Test
+    @DisplayName("活跃订单唯一约束：同一用户同一券存在活跃订单时，再插入活跃订单被唯一索引拒绝")
+    void activeOrder_uniqueConstraintRejectsSecondActive() {
+        createSeckillVoucher(512L, 2);
+        createOrder(1030L, 22L, 512L, VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, LocalDateTime.now().plusMinutes(5));
+
+        VoucherOrder secondActive = new VoucherOrder();
+        secondActive.setId(1031L);
+        secondActive.setUserId(22L);
+        secondActive.setVoucherId(512L);
+        secondActive.setStatus(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID);
+        secondActive.setActiveFlag(VoucherOrderServiceImpl.ACTIVE_FLAG_OCCUPIED);
+        secondActive.setCreateTime(LocalDateTime.now());
+        secondActive.setExpireTime(LocalDateTime.now().plusMinutes(15));
+        secondActive.setUpdateTime(LocalDateTime.now());
+
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> voucherOrderService.save(secondActive));
     }
 
     @Test

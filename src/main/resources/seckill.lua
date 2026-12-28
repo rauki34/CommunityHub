@@ -35,6 +35,7 @@ redis.call('incrby',stockKey,-1)
 -- 3.6.下单(保存)用户 sadd orderKey userId
 redis.call('sadd',orderKey,userId)
 --3.7. 写入 Stream Outbox（与库存扣减、用户标记在同一脚本内原子执行）
-redis.call('xadd','stream.orders','*', 'userId',userId,'voucherId',voucherId,'id',orderId)
+-- MAXLEN ~ 10000 近似裁剪，避免 Stream 无限增长；中继投递成功后会 XDEL 已处理消息
+redis.call('xadd','stream.orders','MAXLEN','~',10000,'*', 'userId',userId,'voucherId',voucherId,'id',orderId)
 --3.8. 返回 0 表示预占成功（脚本必须显式返回数字，避免把 XADD 的消息ID当作返回值）
 return 0

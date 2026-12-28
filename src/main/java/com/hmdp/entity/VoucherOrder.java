@@ -63,6 +63,11 @@ public class VoucherOrder implements Serializable {
     private LocalDateTime expireTime;
 
     /**
+     * 一人一单名额标记：1=占用（未支付/已支付/已核销）；NULL=已取消释放（允许再次购买）
+     */
+    private Integer activeFlag;
+
+    /**
      * 支付时间
      */
     private LocalDateTime payTime;

@@ -35,6 +35,7 @@ class SeckillVoucherListenerTest {
     @Test
     @DisplayName("监听器：解析消息后调用幂等落库，发布下单热榜事件，并按支付超时时间计算延迟级别发送关单延迟消息")
     void onMessage_handlesOrder_publishesEventAndSendsDelayMessage() {
+        when(voucherOrderService.handleSeckillOrder(any())).thenReturn(true);
         when(voucherOrderService.timeoutDelayLevel()).thenReturn(15);
         Voucher voucher = new Voucher();
         voucher.setId(10L);
@@ -66,6 +67,7 @@ class SeckillVoucherListenerTest {
     @Test
     @DisplayName("监听器：热榜事件发布异常不影响延迟关单消息发送")
     void onMessage_hotEventFailure_doesNotBreakOrderFlow() {
+        when(voucherOrderService.handleSeckillOrder(any())).thenReturn(true);
         when(voucherOrderService.timeoutDelayLevel()).thenReturn(15);
         Voucher voucher = new Voucher();
         voucher.setId(10L);
@@ -77,5 +79,16 @@ class SeckillVoucherListenerTest {
 
         verify(voucherOrderService).handleSeckillOrder(any());
         verify(rocketMQTemplate).syncSend(eq("order-timeout-topic"), any(), eq(3000L), eq(15));
+    }
+
+    @Test
+    @DisplayName("监听器：重复/无效消息（handleSeckillOrder 返回 false）不再发布热榜事件、不再发送延迟消息")
+    void onMessage_duplicateOrder_skipsEventAndDelayMessage() {
+        when(voucherOrderService.handleSeckillOrder(any())).thenReturn(false);
+
+        listener.onMessage("{\"id\":2004,\"userId\":10,\"voucherId\":12}");
+
+        verify(voucherOrderService).handleSeckillOrder(any());
+        verifyNoInteractions(shopHotRankService, rocketMQTemplate, voucherService);
     }
 }

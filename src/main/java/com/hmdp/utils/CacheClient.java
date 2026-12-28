@@ -6,10 +6,14 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.entity.Shop;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -19,6 +23,15 @@ import java.util.function.Function;
 @Component
 public class CacheClient {
     private final StringRedisTemplate stringRedisTemplate;
+
+    /** 释放锁：比较 token 一致才删除，避免误删其他线程的锁 */
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT;
+
+    static {
+        UNLOCK_SCRIPT = new DefaultRedisScript<>();
+        UNLOCK_SCRIPT.setLocation(new ClassPathResource("unlock_shop.lua"));
+        UNLOCK_SCRIPT.setResultType(Long.class);
+    }
 
 
     public CacheClient(StringRedisTemplate stringRedisTemplate) {
@@ -97,9 +110,10 @@ public class CacheClient {
         }
         //4.2.已过期，需要缓存重建
         //5.缓存重建
-        //5.1.获取互斥锁
+        //5.1.获取互斥锁（锁值使用唯一 token，释放时比对以防超时后误删新锁）
         String lockKey = RedisConstants.LOCK_SHOP_KEY + id;
-        boolean isLock = tryLock(lockKey);
+        String lockToken = UUID.randomUUID().toString();
+        boolean isLock = tryLock(lockKey, lockToken);
         if(isLock){
             //5.2.成功，开启独立线程实现缓存重建
             CACHE_REBUILD_EXECUTOR.submit(()->{
@@ -114,8 +128,8 @@ public class CacheClient {
                 } catch (Exception e) {
                     log.error("缓存重建失败 key={}", key, e);
                 } finally {
-                    //释放锁（必须释放加锁用的 lockKey，而不是缓存 key）
-                    unLock(lockKey);
+                    //释放锁（必须释放加锁用的 lockKey 并校验 token，而不是缓存 key）
+                    unLock(lockKey, lockToken);
                 }
             });
         }
@@ -126,19 +140,25 @@ public class CacheClient {
     }
     /**
      * 创建锁
-     * @param key
-     * @return
+     * @param key 锁 key
+     * @param token 当前持有者唯一标识
+     * @return 是否获取成功
      */
-    private boolean tryLock(String key){
-        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS);
+    private boolean tryLock(String key, String token){
+        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, token, RedisConstants.LOCK_SHOP_TTL, TimeUnit.SECONDS);
         return BooleanUtil.isTrue(flag);
     }
 
     /**
-     * 释放锁
-     * @param key
+     * 释放锁：仅删除值等于 token 的锁，避免锁过期后旧线程误删新持有者的锁
+     * @param key 锁 key
+     * @param token 当前持有者唯一标识
      */
-    private void unLock(String key){
-        stringRedisTemplate.delete(key);
+    private void unLock(String key, String token){
+        try {
+            stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(key), token);
+        } catch (Exception e) {
+            log.error("释放缓存重建锁失败 key={}", key, e);
+        }
     }
 }

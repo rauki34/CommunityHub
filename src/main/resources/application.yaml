@@ -8,7 +8,7 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://127.0.0.1:3306/dingping?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
     username: root
-    password: 290390
+    password: ${MYSQL_PASSWORD:}
   redis:
     host: 127.0.0.1
     port: 6379
@@ -33,3 +33,8 @@ mybatis-plus:
 logging:
   level:
     com.hmdp: debug
+
+hmdp:
+  rate-limit:
+    # 默认不信任 X-Forwarded-For（防伪造绕过 IP 限流）；仅可信网关后可开启
+    trust-forwarded-for: false

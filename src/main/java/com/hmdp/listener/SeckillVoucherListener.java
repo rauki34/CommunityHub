@@ -48,7 +48,13 @@ public class SeckillVoucherListener implements RocketMQListener<String> {
         VoucherOrder voucherOrder = JSONUtil.toBean(msg, VoucherOrder.class);
         log.info("RocketMQ 秒杀订单消费: {}", voucherOrder);
         // 幂等落库；失败抛出异常，交给 RocketMQ 重试
-        voucherOrderService.handleSeckillOrder(voucherOrder);
+        boolean created = voucherOrderService.handleSeckillOrder(voucherOrder);
+        if (!created) {
+            // 重复/无效消息：订单此前已落库或被忽略，不再重复发布热榜事件与延迟关单消息
+            log.info("秒杀订单为重复或无效消息，跳过热榜事件与延迟关单消息 orderId={}",
+                    voucherOrder == null ? null : voucherOrder.getId());
+            return;
+        }
         // 发布下单事件（eventId=order:{orderId}，重复消费由消费端去重）
         publishOrderEvent(voucherOrder);
         // 发送 RocketMQ 延迟消息：延迟级别按订单支付超时时间计算，到期后检查订单是否仍未支付

@@ -139,6 +139,16 @@ public class SeckillOutboxRelay {
 
     private void acknowledge(String recordId) {
         stringRedisTemplate.opsForStream().acknowledge(STREAM_KEY, GROUP, recordId);
+        // 已 ACK 后从 Stream 删除该条，避免消息永久堆积占用内存，也减少 NOGROUP 重建组时的全量重放量
+        try {
+            Long deleted = stringRedisTemplate.opsForStream().delete(STREAM_KEY, recordId);
+            if (deleted == null || deleted == 0L) {
+                log.debug("Stream 消息已 ACK 但未删除（可能已被清理）recordId={}", recordId);
+            }
+        } catch (Exception e) {
+            // 删除失败不影响投递结果（已 ACK），下一轮也不会重复投递；记录日志便于排查
+            log.warn("Stream 消息已 ACK 但删除失败 recordId={}", recordId, e);
+        }
     }
 
     private VoucherOrder toOrder(Map<Object, Object> values) {

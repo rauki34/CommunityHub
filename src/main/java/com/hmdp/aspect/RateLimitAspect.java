@@ -7,6 +7,7 @@ import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.reflect.MethodSignature;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -36,6 +37,14 @@ public class RateLimitAspect {
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
+    /**
+     * 是否信任客户端请求头 X-Forwarded-For。
+     * 默认 false：使用 TCP 连接的对端地址，防止客户端伪造 X-Forwarded-For 绕过按 IP 限流；
+     * 仅当应用部署在可信网关（如 Nginx）之后且网关会覆盖该请求头时才可开启。
+     */
+    @Value("${hmdp.rate-limit.trust-forwarded-for:false}")
+    private boolean trustForwardedFor = false;
+
     @Around("@annotation(com.hmdp.annotation.RateLimiter)")
     public Object around(ProceedingJoinPoint joinPoint) throws Throwable {
         MethodSignature signature = (MethodSignature) joinPoint.getSignature();
@@ -43,12 +52,12 @@ public class RateLimitAspect {
         RateLimiter rateLimiter = method.getAnnotation(RateLimiter.class);
 
         String key = buildKey(rateLimiter);
+        // 时间戳由 sliding_window.lua 内 redis.call('time') 生成，应用侧不再传 now
         Long allowed = stringRedisTemplate.execute(
                 SLIDING_WINDOW_SCRIPT,
                 java.util.Collections.singletonList(key),
                 String.valueOf(rateLimiter.windowSeconds()),
-                String.valueOf(rateLimiter.count()),
-                String.valueOf(System.currentTimeMillis())
+                String.valueOf(rateLimiter.count())
         );
 
         if (allowed == null || allowed == 0L) {
@@ -76,12 +85,16 @@ public class RateLimitAspect {
             return "unknown";
         }
         HttpServletRequest request = attributes.getRequest();
+        if (!trustForwardedFor) {
+            // 默认不信 X-Forwarded-For，避免客户端伪造请求头绕过 IP 限流
+            String remoteAddr = request.getRemoteAddr();
+            return remoteAddr == null ? "unknown" : remoteAddr;
+        }
         String ip = request.getHeader("X-Forwarded-For");
         if (ip == null || ip.isEmpty() || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getRemoteAddr();
-        } else {
-            ip = ip.split(",")[0].trim();
+            String remoteAddr = request.getRemoteAddr();
+            return remoteAddr == null ? "unknown" : remoteAddr;
         }
-        return ip;
+        return ip.split(",")[0].trim();
     }
 }

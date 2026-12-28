@@ -18,7 +18,7 @@ CommunityHub 压测脚本（JMeter 5.6+）。用于验证三接口的吞吐/延�
 
 ## 0. 前置条件
 
-- 本地或测试环境已启动 MySQL / Redis / RocketMQ，并且应用运行在 `127.0.0.1:8081`。
+- 本地或测试环境已启动 MySQL / Redis / RocketMQ，并且应用以 `--hmdp.rate-limit.trust-forwarded-for=true` 运行在 `127.0.0.1:8081`（TG1 使用随机 `X-Forwarded-For` 模拟多客户端 IP；应用默认不信任该请求头，不开启会全部按 `127.0.0.1` 限流）。
 - 已执行数据库脚本 `src/main/resources/db/hmdp.sql` 与 `src/main/resources/db/migration/` 下的迁移脚本。
 - 索引/库存等初始数据由下一步准备脚本写入（不会影响其他优惠券）。
 
@@ -76,7 +76,7 @@ redis-cli XPENDING stream.orders seckill-order-relay   # 期望 pending 0
 ## 注意事项
 
 - 单机同机压测（JMeter 与被测服务、MySQL、Redis、RocketMQ 在同一台机器）时，客户端/资源竞争会拉低绝对吞吐，适合看前后对比与稳定性；正式容量评估请将压测机独立部署，并配合 CPU/GC/连接池/慢查询监控。
-- `GET /shop/{id}` 的限流维度是 IP（20 次/秒/IP）。TG1 为每个请求随机生成 `X-Forwarded-For` 模拟不同客户端 IP，否则单 IP 压测时几乎全部请求会被限流返回「操作过于频繁，请稍后再试」，测不到缓存/下游服务真实性能（生产环境应只信任可信网关写入的该头）。
+- `GET /shop/{id}` 的限流维度是 IP（20 次/秒/IP）。TG1 为每个请求随机生成 `X-Forwarded-For` 模拟不同客户端 IP，否则单 IP 压测时几乎全部请求会被限流返回「操作过于频繁，请稍后再试」，测不到缓存/下游服务真实性能。应用默认 `hmdp.rate-limit.trust-forwarded-for=false`（不信任该头、按 `remoteAddr` 限流），压测时必须显式加 `--hmdp.rate-limit.trust-forwarded-for=true` 启动应用；生产环境只有在可信网关之后才可开启。
 - **先预热再记录数据**：JVM 冷启动/JIT 编译和连接池初始化会显著抬高尾部延迟（实测同一计划首次运行秒杀 P99 约 175ms，预热后约 19ms）。正式采集前建议先低负载或完整跑一轮预热，再执行 `prepare_data.py` 重置数据后正式压测。
 - Test Plan 中线程 ramp-up 分别 3s / 3s / 2s，报告里的总吞吐包含爬坡阶段，峰值按 1s 窗口统计。
 - 压测产生的 `result.jtl`、`report/` 已在 `.gitignore` 中忽略。
