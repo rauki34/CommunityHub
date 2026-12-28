@@ -28,6 +28,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationAdapter;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.annotation.Generated;
 import javax.annotation.Resource;
@@ -246,27 +248,59 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             return Result.fail("店铺id不能为空");
         }
         //1.先修改数据库
-        updateById(shop);
-        //2.一致性保障：本地缓存立即失效 + MQ 广播各节点失效 + 延迟双删，MQ 异常时降级直接删 Redis
-        shopCacheInvalidator.invalidate(shop.getId());
+        if (!updateById(shop)) {
+            return Result.fail("店铺不存在或更新失败");
+        }
+        //2.一致性保障：缓存失效必须在事务提交后执行，避免并发读在提交前用旧值回填缓存
+        //  （本地 L1 失效 + MQ 广播各节点失效 + 延迟双删，MQ 异常时降级直接删 Redis）
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronizationAdapter() {
+                @Override
+                public void afterCommit() {
+                    shopCacheInvalidator.invalidate(shop.getId());
+                }
+            });
+        } else {
+            shopCacheInvalidator.invalidate(shop.getId());
+        }
         return Result.ok();
     }
 
     @Override
     public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
-        //1.是否根据坐标查询
-        if(x==null||y==null){
-            //不需要坐标查询，该数据库查询
+        if (typeId == null) {
+            return Result.fail("店铺类型不能为空");
+        }
+        //1.分页参数校验：页码 >= 1 且分页偏移/截止位置不溢出 int
+        if (current == null || current < 1) {
+            return Result.fail("页码不合法");
+        }
+        long pageSize = SystemConstants.DEFAULT_PAGE_SIZE;
+        long fromLong = (long) (current - 1) * pageSize;
+        long endLong = (long) current * pageSize;
+        if (fromLong > Integer.MAX_VALUE || endLong > Integer.MAX_VALUE) {
+            return Result.fail("页码过大");
+        }
+        //2.坐标参数校验：必须同时为空（普通分页）或同时为合法经纬度（附近商户）
+        boolean noCoord = x == null && y == null;
+        if (!noCoord) {
+            if (x == null || y == null || !isValidLng(x) || !isValidLat(y)) {
+                return Result.fail("坐标参数不合法");
+            }
+        }
+        //3.不按坐标查询：按 id 升序分页，count 查询关闭（列表页不需要总数）
+        if (noCoord) {
             Page<Shop> page = query()
                     .eq("type_id", typeId)
-                    .page(new Page<>(current, SystemConstants.DEFAULT_PAGE_SIZE));
+                    .orderByAsc("id")
+                    .page(new Page<>(current, pageSize, false));
             return Result.ok(page.getRecords());
         }
-        //2.计算分页参数
-        int from=(current-1)*SystemConstants.DEFAULT_PAGE_SIZE;
-        int end=current*SystemConstants.DEFAULT_PAGE_SIZE;
+        //4.计算分页参数
+        int from = (int) fromLong;
+        int end = (int) endLong;
 
-        //3.查询redis，按照距离排序，分页。结果：shopId,distance
+        //5.查询redis，按距离升序排序再分页（不排序时 Redis 返回顺序不确定，分页会重复/漏数据）
         String key = SHOP_GEO_KEY + typeId;
         //在 Redis 中按地理坐标（x, y）查询距离当前用户位置 5000 米内的商店
         GeoResults<RedisGeoCommands.GeoLocation<String>> results = stringRedisTemplate.opsForGeo()
@@ -274,14 +308,15 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
                         key,
                         GeoReference.fromCoordinate(x, y),
                         new Distance(5000),
-                        RedisGeoCommands.GeoSearchCommandArgs.newGeoSearchArgs().includeDistance().limit(end)
+                        RedisGeoCommands.GeoSearchCommandArgs.newGeoSearchArgs()
+                                .includeDistance().sortAscending().limit(end)
                 );
-        if(results==null){
+        if (results == null || results.getContent() == null) {
             return Result.ok(Collections.emptyList());
         }
-        //4.解析出id
+        //解析出id
         List<GeoResult<RedisGeoCommands.GeoLocation<String>>> list = results.getContent();
-        if(list.size()<=from){
+        if (list.size() <= from) {
             return Result.ok(Collections.emptyList());
         }
         //4.1.截取从from到end部分  跳过前 from 个结果，实现分页
@@ -304,5 +339,13 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         }
         //6.返回
         return Result.ok(shops);
+    }
+
+    private boolean isValidLng(Double x) {
+        return x != null && !x.isNaN() && !x.isInfinite() && Math.abs(x) <= 180D;
+    }
+
+    private boolean isValidLat(Double y) {
+        return y != null && !y.isNaN() && !y.isInfinite() && Math.abs(y) <= 85.05112878D;
     }
 }

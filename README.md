@@ -36,14 +36,15 @@
 **缓存不一致是怎么处理的？**
 
 * **防穿透**：DB 不存在时写入空字符串占位（2min）。对比布隆过滤器，空值占位实现简单、无需维护位图；重建时若 DB 数据为 null，也会写空值占位而不是写入空对象，避免后续反序列化 NPE。
-* **商铺更新**：更新 DB 后，本机 L1 立即失效 → `asyncSend` 广播 `cache-delete-topic` → 所有节点消费后失效各自 L1 并删除 Redis（失败抛异常由 MQ 重试）→ 延迟 500ms 再删一次 Redis（延迟双删，覆盖并发读回填旧值的窗口）；MQ 发送失败时降级为直接删除本机 Redis。
+* **商铺更新**：`updateById` 成功后在**事务提交后**（`TransactionSynchronization.afterCommit`）失效缓存：本机 L1 立即失效 → `asyncSend` 广播 `cache-delete-topic`（**RocketMQ 广播模式**，每个节点都消费，避免集群模式只到一个节点导致其他节点 L1 残留旧值）→ 各节点消费后失效各自 L1 并删除 Redis（失败抛异常由 MQ 重试）→ 延迟 500ms 再删一次 Redis（延迟双删，覆盖并发读回填旧值的窗口）；MQ 发送失败时降级为直接删除本机 Redis。`updateById` 影响 0 行时直接返回失败，不触发缓存失效。
 * **为什么不只靠短 TTL？** 纯短 TTL 最简单、无 MQ 依赖，但商铺改价后要等 TTL 才生效。既然系统里已经有 RocketMQ，就用了“短 TTL 本地缓存 + 主动广播失效 + 延迟双删”的组合。
 
 **验证时修掉的坑**
 
 * 逻辑过期重建在 `finally` 里误把缓存 key 当锁 key 删除，导致锁只能等 10s 自然过期；
+* 重建锁值为 UUID token，释放时通过 Lua 比对 token 再删除，避免重建超过 10s 锁过期后旧线程误删新持有者的锁；
 * 重建查库返回 null 时仍写入逻辑过期对象，下一次读取触发 NPE；
-* 新增 Caffeine、失效广播、监听重试等 26 个单元测试，覆盖上述场景。
+* 新增 Caffeine、失效广播、监听重试等 29 个单元测试，覆盖上述场景。
 
 ---
 
@@ -71,9 +72,10 @@ ZCARD key
 ZADD key now now..'-'..random
 ```
 
-* 查、判、写必须原子，所以放在 `sliding_window.lua` 里；同时减少多次网络往返。
+* 查、判、写必须原子，所以放在 `sliding_window.lua` 里；同时减少多次网络往返；时间戳由 Lua 内 `redis.call('time')` 生成，避免多实例应用时钟漂移导致窗口错乱。
 * 通过 `@RateLimiter(key, windowSeconds, count, dimension)` 注解 + AOP 统一接入，`dimension` 支持 `global / ip / user`。
-* 压测时踩到一个坑：`GET /shop/{id}` 的限流维度是 IP，单机同 IP 用 JMeter 压测时会疯狂命中限流（HTTP 200 但业务 `success=false`），所以压测脚本给每个请求随机生成 `X-Forwarded-For` 模拟不同客户端 IP；生产环境必须只信任可信网关写入的该请求头。
+* IP 维度默认不信任 `X-Forwarded-For`（`hmdp.rate-limit.trust-forwarded-for: false`），直接使用 TCP 对端地址 `request.getRemoteAddr()`，防止客户端伪造请求头绕过限流；仅当应用部署在可信网关之后、且网关会覆盖该请求头时才可开启。
+* 压测时踩到一个坑：`GET /shop/{id}` 的限流维度是 IP，单机同 IP 用 JMeter 压测时会疯狂命中限流（HTTP 200 但业务 `success=false`），所以压测环境显式开启 `hmdp.rate-limit.trust-forwarded-for=true`，压测脚本给每个请求随机生成 `X-Forwarded-For` 模拟不同客户端 IP。
 
 ---
 
@@ -93,14 +95,15 @@ Lua 成功后如果 `convertAndSend` 失败或应用在返回前宕机，Redis �
 
 * 脚本最后一行 `XADD` 的返回值是消息 ID 字符串，而客户端按 `Long` 接收会拿不到成功结果 → 显式 `return 0`；
 * 重复下单判断必须在库存判断之前，否则售罄后已购用户会收到“库存不足”而不是“不能重复下单”；
-* 压测清空 Stream 时发现：Stream/消费者组被删除后，中继的 `groupReady` 仍为 true，`XREADGROUP` 一直抛 `NOGROUP`，中继永久失效 → 现在识别 `NOGROUP` 后重置标记、重建消费者组并从 0 重放流内消息（单测覆盖）。
+* 压测清空 Stream 时发现：Stream/消费者组被删除后，中继的 `groupReady` 仍为 true，`XREADGROUP` 一直抛 `NOGROUP`，中继永久失效 → 现在识别 `NOGROUP` 后重置标记、重建消费者组并从 0 重放流内消息（单测覆盖）；
+* `XACK` 之后还需要 `XDEL` 删除已处理条目（`XADD` 带 `MAXLEN ~ 10000` 近似裁剪），否则 Stream 会无限增长，NOGROUP 重建组时还会全量重投。
 
 **消费端如何保证幂等和安全？**
 
-* 订单号已存在（重复投递）或同一用户已购该券 → 直接忽略；
+* 订单号已存在（重复投递）或同一用户已有该券的**有效订单**（未支付/已支付/已核销且 `active_flag=1`）→ 先执行 `seckill_rollback.lua` 释放本次 Redis 预占再忽略，不白扣库存；
+* **活跃订单唯一，取消后可复购**：`tb_voucher_order` 使用 `(user_id, voucher_id, active_flag)` 唯一索引——活跃订单 `active_flag=1` 占用一人一单名额，超时关单置 `active_flag=NULL` 释放（MySQL / H2 唯一索引允许多个 NULL），同一用户超时取消后可以再次购买；
 * DB 库存用 CAS 扣减（`stock > 0`），失败则执行 `seckill_rollback.lua` 把 Redis 预占的库存和用户标记还回去；
-* `tb_voucher_order` 增加 `(user_id, voucher_id)` 唯一索引兜底；
-* 扣库存与保存订单在同一个数据库事务中，异常交给 RocketMQ 重试。
+* 扣库存与保存订单在同一个数据库事务中，异常交给 RocketMQ 重试；`handleSeckillOrder` 返回是否新落库，重复/无效消息不会重发延迟关单消息与下单热榜事件。
 
 ---
 
@@ -124,11 +127,11 @@ UPDATE tb_voucher_order SET status = 2, pay_time = now
 WHERE id = ? AND status = 1 AND expire_time > now;
 
 -- 关单：未支付且已过期
-UPDATE tb_voucher_order SET status = 4, update_time = now
+UPDATE tb_voucher_order SET status = 4, active_flag = NULL, update_time = now
 WHERE id = ? AND status = 1 AND expire_time <= now;
 ```
 
-两条 SQL 互斥，并发下只有一方能成功。关单成功后才会回补数据库库存，并执行 `seckill_release.lua` 把 Redis 秒杀库存 +1 并移除用户购买标记（只在库存 key 存在时执行），所以不会重复关单导致重复加库存，也不会误关已支付订单；测试覆盖了支付/关单互斥和并发竞争。
+两条 SQL 互斥，并发下只有一方能成功。关单成功后才会回补数据库库存，并执行 `seckill_release.lua` 把 Redis 秒杀库存 +1 并移除用户购买标记（只在库存 key 存在时执行），所以不会重复关单导致重复加库存，也不会误关已支付订单；同时把 `active_flag` 置 NULL 释放一人一单名额，用户可再次购买（旧订单保留为已取消历史记录）。测试覆盖了支付/关单互斥、并发竞争、超时取消后同用户复购和重复消息幂等。
 
 ---
 
@@ -137,17 +140,17 @@ WHERE id = ? AND status = 1 AND expire_time <= now;
 目标：按最近 5 分钟的行为计算“商家热度榜”，避免历史累计数据让老店长期霸榜。
 
 * **事件采集**：浏览（`view:{uuid}`）、下单（`order:{orderId}`）、支付（`pay:{orderId}`）三类事件经 RocketMQ 异步发送（`asyncSend`），失败只记日志，不影响主流程；业务幂等键让重复事件有固定 ID。
-* **消费幂等**：`hot:dedupe:{eventId}` SETNX 去重，事件同时写入 `tb_shop_hot_event` 作为重建数据源。
+* **消费幂等**：`hot:dedupe:{eventId}` SETNX 先做快速去重，同时以 DB 唯一键插入结果为准：插入冲突（例如去重 key 过期后重放）直接忽略、不重复累加计数；计数更新失败则回滚刚插入的 DB 行并释放去重 key，保证 MQ 重试可以完整重放。事件同时写入 `tb_shop_hot_event` 作为重建数据源。
 * **窗口聚合**：1 分钟一个桶，窗口 5 个桶；PV、下单、支付用 ZSET 计数；UV 用每桶一个 SET 按 userId 去重，快照时对 5 个桶的用户集合求并集，得到窗口级 UV。
 * **热度公式**：`hotScore = PV×1 + UV×3 + 下单×10 + 支付×50`，同分按支付、下单、UV、PV 和店铺 ID 排序；权重、窗口、桶大小都可通过 `hmdp.hot.*` 配置。
-* **快照与重建**：计算好的榜单写到 `hot:rank:data`（Hash）、`hot:rank:zset`（ZSET）和 `hot:rank:time`；写入时先写临时 Key 再 `RENAME` 原子替换，避免请求读到半成品。快照不存在时触发重建；如果 Redis 窗口桶也丢了，自动回源 `tb_shop_hot_event` 按时间窗口重新聚合。
+* **快照与重建**：计算好的榜单写到 `hot:rank:data`（Hash）、`hot:rank:zset`（ZSET）和 `hot:rank:time`；多实例共享分布式锁 `hot:rank:refresh:lock`（`SET NX PX 10000` + UUID token，Lua 比对 token 释放），只有抢到锁的实例执行刷新；临时 Key 带 UUID 后缀，通过 Lua 一次性完成两个 `RENAME` 与 `time` 写入，**原子替换**旧快照避免请求读到半成品；查询发现快照缺失时只尝试抢锁重建，抢不到锁直接读现有快照，不在请求线程惊群回源；如果 Redis 窗口桶也丢了，自动回源 `tb_shop_hot_event` 按时间窗口重新聚合。
 
 ---
 
 ### 其他 Redis 应用
 
 * 点赞与点赞榜：ZSET，score 为时间戳，支持按时间排序取 Top5。
-* 关注 Feed 流：ZSET 存博客推送，`ZREVRANGEBYSCORE` 滚动分页。
+* 关注 Feed 流：ZSET 存博客推送，写入按 500 粉丝一批 pipeline，`ZREVRANGEBYSCORE` 滚动分页（同一毫秒多篇跨页时累加 offset，避免重复读取）。
 * 共同关注：SINTER 求两个用户关注集合的交集。
 * 附近商户：GEO 按距离搜索并分页。
 * 签到统计：BitMap（`SETBIT` / `BITFIELD`）按位记录，内存占用极小。
@@ -160,11 +163,14 @@ WHERE id = ? AND status = 1 AND expire_time <= now;
 **环境**：JDK 8、Maven 3.8+、MySQL 8、Redis 6+、RocketMQ 4.9+/5.x（NameServer `127.0.0.1:9876`、Broker `127.0.0.1:10911`）。
 
 ```bash
-# 1. 初始化数据库（全新库导入 hmdp.sql；存量库再执行 db/migration 下的两个脚本）
+# 1. 初始化数据库（全新库导入 hmdp.sql；存量库再执行 db/migration 下的迁移脚本）
+#    迁移脚本：V20261226__order_lifecycle.sql、V20261226__shop_hot_rank.sql、V20261228__order_active_flag.sql
 mysql -h127.0.0.1 -u root -p -e "CREATE DATABASE IF NOT EXISTS dingping DEFAULT CHARACTER SET utf8mb4;"
 mysql -h127.0.0.1 -u root -p --default-character-set=utf8mb4 dingping < src/main/resources/db/hmdp.sql
 
 # 2. 配置 application.yaml（rocketmq/mybatis-plus/logging 必须在 YAML 根级；不要提交真实密码）
+#    数据库密码从环境变量 MYSQL_PASSWORD 读取：
+export MYSQL_PASSWORD=你的密码
 #    也可用启动参数覆盖：--spring.datasource.password=your_password
 
 # 3. 构建与启动（默认端口 8081）
@@ -174,16 +180,16 @@ java -jar target/hm-dianping-0.0.1-SNAPSHOT.jar
 # 4. 准备演示/压测数据（创建秒杀券 888、300 个 token、预热商铺缓存）
 python loadtest/prepare_data.py --mysql-bin mysql --mysql-port 3306 --mysql-user root --db dingping --redis-port 6379
 
-# 5. JMeter 压测（在仓库根目录执行）
+# 5. JMeter 压测（在仓库根目录执行；压测需用 --hmdp.rate-limit.trust-forwarded-for=true 启动应用，见 loadtest/README.md）
 jmeter -n -t loadtest/communityhub.jmx -l loadtest/result.jtl -e -o loadtest/report -Jtokens.csv=loadtest/tokens.csv
 python loadtest/parse_result.py loadtest/result.jtl
 ```
 
-**测试**：14 个测试类共 **74 个用例**（H2 内存库 + Mockito + 本地 Redis；H2 集成测试会排除 RocketMQ 自动配置并 mock MQ/Redisson）：
+**测试**：19 个测试类共 **104 个用例**（H2 内存库 + Mockito + 本地 Redis；H2 集成测试会排除 RocketMQ 自动配置并 mock MQ/Redisson）：
 
 ```bash
-mvn test -Dtest='ApplicationConfigTest,CacheClientTest,ShopLocalCacheTest,ShopCacheInvalidatorTest,CacheDeleteListenerTest,ShopServiceImplCacheTest,VoucherOrderSeckillTest,SeckillOutboxRelayTest,SeckillVoucherListenerTest,SeckillLuaRedisTest,OrderLifecycleIntegrationTest,ShopHotRankIntegrationTest,ShopHotRankServiceTest,ShopHotEventListenerTest'
-# Tests run: 74, Failures: 0, Errors: 0, Skipped: 0
+mvn test -Dtest='ApplicationConfigTest,CacheClientTest,ShopLocalCacheTest,ShopCacheInvalidatorTest,CacheDeleteListenerTest,ShopServiceImplCacheTest,VoucherOrderSeckillTest,SeckillOutboxRelayTest,SeckillVoucherListenerTest,SeckillLuaRedisTest,OrderLifecycleIntegrationTest,ShopHotRankIntegrationTest,ShopHotRankServiceTest,ShopHotEventListenerTest,UploadPathTest,ShopTypeServiceImplTest,ShopServiceImplQueryByTypeTest,BlogFeedCursorTest,RateLimitAspectTest'
+# Tests run: 104, Failures: 0, Errors: 0, Skipped: 0
 ```
 
 原有的 `HmDianPingApplicationTests`、`ShopCacheTest`、`VoucherOrderControllerTest` 依赖真实的 MySQL/RocketMQ 数据，未纳入上述命令，可在联调环境按需执行。
@@ -194,7 +200,7 @@ mvn test -Dtest='ApplicationConfigTest,CacheClientTest,ShopLocalCacheTest,ShopCa
 
 * 热榜事件是旁路统计，MQ 不可用时只记日志不补录，极端情况会少计，可增加本地重试或事件补偿表。
 * `GET /shop/{id}` 的逻辑过期模型在缓存不存在时不会自动回源 DB，依赖预热；如果业务要求首次访问必达，可改为穿透查询兜底。
-* 登录态、限流计数、热榜窗口均依赖单机 Redis；生产可考虑 Redis Cluster、限流下沉到网关，并将 `X-Forwarded-For` 限制为可信代理才接受。
+* 登录态、限流计数、热榜窗口均依赖单机 Redis；生产可考虑 Redis Cluster、限流下沉到网关。`X-Forwarded-For` 默认不信任（`hmdp.rate-limit.trust-forwarded-for=false`），仅可信网关后可开启。
 * 尚未接入 Micrometer/Prometheus、GC 与连接池监控；后续可在独立压测机上做阶梯并发（50/100/200/400）找 QPS 拐点，并尝试把限流与秒杀 Lua 合并以减少一次 Redis 往返。
 
 ---
@@ -213,7 +219,7 @@ mvn test -Dtest='ApplicationConfigTest,CacheClientTest,ShopLocalCacheTest,ShopCa
 
 * **零超卖、零丢单**：1500 次抢购中恰好 100 单成功并落库，对应 100 个不同用户、全部为未支付；DB 库存 0、Redis 库存 0、`stream.orders` pending 0。其余 1400 次为业务拒绝（库存不足 1000、不能重复下单 400），符合“一人一单 + 库存 100”的预期。
 * **读链路**：热榜读 Redis 快照，P99 仅 2ms；商铺详情经过 Token 刷新、限流 Lua、缓存读取和异步事件发送，P99 42ms，仍明显快于回源数据库。
-* **限流确实在生效**：压测初期没有加随机 `X-Forwarded-For` 时，单 IP 的 6400 次请求只有约 20 次/秒成功，其余 6221 次返回限流拒绝（HTTP 200）；给每个请求模拟不同客户端 IP 后 6400 次全部成功。
+* **限流确实在生效**：压测初期没有加随机 `X-Forwarded-For` 时，单 IP 的 6400 次请求只有约 20 次/秒成功，其余 6221 次返回限流拒绝（HTTP 200）；压测环境开启 `hmdp.rate-limit.trust-forwarded-for=true` 并给每个请求模拟不同客户端 IP 后 6400 次全部成功（默认配置仍为不信任该请求头）。
 * **异步化小优化**：热榜事件发送由同步 `convertAndSend` 改为 `asyncSend` 后，同机小流量脚本中 `/shop/1` 吞吐约 1229 → 1306 QPS、P50 25.7 → 23.5ms（仅供参考，以带业务断言的 JMeter 数据为准）。
 
 **压测过程中暴露的三个问题**

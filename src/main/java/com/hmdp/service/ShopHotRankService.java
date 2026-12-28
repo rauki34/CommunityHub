@@ -1,6 +1,7 @@
 package com.hmdp.service;
 
 import cn.hutool.json.JSONUtil;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.ShopHotRankItem;
 import com.hmdp.entity.Shop;
@@ -11,8 +12,10 @@ import org.apache.rocketmq.client.producer.SendCallback;
 import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -54,6 +57,22 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
     public static final String SNAPSHOT_HASH_KEY = "hot:rank:data";
     public static final String SNAPSHOT_ZSET_KEY = "hot:rank:zset";
     public static final String SNAPSHOT_TIME_KEY = "hot:rank:time";
+    /** 快照刷新分布式锁：多实例定时刷新/请求线程重建时只有一个节点真正执行 */
+    public static final String REFRESH_LOCK_KEY = "hot:rank:refresh:lock";
+    private static final long REFRESH_LOCK_TTL_SECONDS = 10L;
+
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT;
+    private static final DefaultRedisScript<Long> REPLACE_SNAPSHOT_SCRIPT;
+
+    static {
+        UNLOCK_SCRIPT = new DefaultRedisScript<>();
+        UNLOCK_SCRIPT.setLocation(new ClassPathResource("unlock_shop.lua"));
+        UNLOCK_SCRIPT.setResultType(Long.class);
+
+        REPLACE_SNAPSHOT_SCRIPT = new DefaultRedisScript<>();
+        REPLACE_SNAPSHOT_SCRIPT.setLocation(new ClassPathResource("replace_snapshot.lua"));
+        REPLACE_SNAPSHOT_SCRIPT.setResultType(Long.class);
+    }
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
@@ -178,18 +197,26 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
             return false;
         }
         try {
-            // 先落 DB 副本（唯一键冲突说明已存在，忽略），保证兜底重建的数据完整性
+            // 以 DB 唯一键插入结果为准：插入成功才更新窗口计数。
+            // 若 save 冲突（事件此前已入库，例如去重 key 过期后重放），直接忽略，不能再次累加计数
             try {
                 event.setEventType(type);
                 event.setCreateTime(java.time.LocalDateTime.now());
                 save(event);
-            } catch (DuplicateKeyException ignored) {
-                log.debug("热榜事件 DB 已存在 eventId={}", event.getEventId());
+            } catch (DuplicateKeyException duplicate) {
+                log.debug("热榜事件 DB 已存在，忽略重复 eventId={}", event.getEventId());
+                return false;
             }
             // 再更新 Redis 窗口统计
             updateWindowCounters(event, type);
             return true;
         } catch (Exception e) {
+            // 计数失败时回滚刚插入的 DB 事件，并释放去重标记，让 MQ 重试时可以完整重放（重新插入 + 计数）
+            try {
+                remove(new QueryWrapper<ShopHotEvent>().eq("event_id", event.getEventId()));
+            } catch (Exception rollbackEx) {
+                log.warn("回滚热榜事件 DB 记录失败 eventId={}", event.getEventId(), rollbackEx);
+            }
             // 处理失败释放去重标记，让 MQ 重试能够重新处理
             try {
                 stringRedisTemplate.delete(dedupeKey);
@@ -229,7 +256,8 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
     // ------------------------------------------------------------------
 
     /**
-     * 查询商家热榜 Top N：优先读 Redis 快照；快照不存在时触发一次重建（优先 Redis 窗口，缺失时回源 DB 事件表）。
+     * 查询商家热榜 Top N：优先读 Redis 快照；快照不存在时尝试抢锁重建（抢不到锁的请求直接读现有快照，
+     * 不在请求线程阻塞或惊群回源 DB）。
      */
     public List<ShopHotRankItem> queryRank(int limit) {
         int size = Math.max(1, Math.min(limit, topSize));
@@ -252,19 +280,43 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
     }
 
     /**
-     * 计算当前窗口热度并原子替换 Redis 快照。
+     * 刷新快照：多实例/请求线程共享一把分布式锁，只有抢到锁的实例执行计算与写入，其余直接跳过。
      * 若 Redis 窗口桶数据为空（例如 Redis 数据丢失或尚未统计），自动回源 DB 事件表重建。
      *
-     * @return 快照中的商铺数量
+     * @return 快照中的商铺数量；未抢到刷新锁时返回 0
      */
     public int refreshSnapshot() {
-        long now = System.currentTimeMillis();
-        List<ShopHotRankItem> items = computeFromRedis(now);
-        if (items.isEmpty()) {
-            items = computeFromDb(now);
+        String lockToken = UUID.randomUUID().toString();
+        if (!tryLockRefresh(lockToken)) {
+            log.debug("未获取到热榜快照刷新锁，跳过本轮刷新");
+            return 0;
         }
-        writeSnapshot(items, now);
-        return items.size();
+        try {
+            long now = System.currentTimeMillis();
+            List<ShopHotRankItem> items = computeFromRedis(now);
+            if (items.isEmpty()) {
+                items = computeFromDb(now);
+            }
+            writeSnapshot(items, now);
+            return items.size();
+        } finally {
+            unLockRefresh(lockToken);
+        }
+    }
+
+    private boolean tryLockRefresh(String token) {
+        Boolean locked = stringRedisTemplate.opsForValue()
+                .setIfAbsent(REFRESH_LOCK_KEY, token, REFRESH_LOCK_TTL_SECONDS, TimeUnit.SECONDS);
+        return Boolean.TRUE.equals(locked);
+    }
+
+    private void unLockRefresh(String token) {
+        try {
+            stringRedisTemplate.execute(UNLOCK_SCRIPT,
+                    java.util.Collections.singletonList(REFRESH_LOCK_KEY), token);
+        } catch (Exception e) {
+            log.warn("释放热榜快照刷新锁失败", e);
+        }
     }
 
     private List<ShopHotRankItem> readSnapshot(int limit) {
@@ -298,8 +350,10 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
             stringRedisTemplate.opsForValue().set(SNAPSHOT_TIME_KEY, String.valueOf(now), ttl, TimeUnit.SECONDS);
             return;
         }
-        String tmpHash = SNAPSHOT_HASH_KEY + ":tmp:" + now;
-        String tmpZset = SNAPSHOT_ZSET_KEY + ":tmp:" + now;
+        // 临时 key 带 UUID 后缀，避免同毫秒多实例/多次刷新互相覆盖临时数据
+        String suffix = now + ":" + UUID.randomUUID().toString().replace("-", "");
+        String tmpHash = SNAPSHOT_HASH_KEY + ":tmp:" + suffix;
+        String tmpZset = SNAPSHOT_ZSET_KEY + ":tmp:" + suffix;
         Map<String, String> hash = new LinkedHashMap<>();
         for (ShopHotRankItem item : items) {
             String shopIdStr = String.valueOf(item.getShopId());
@@ -307,12 +361,20 @@ public class ShopHotRankService extends ServiceImpl<ShopHotEventMapper, ShopHotE
             stringRedisTemplate.opsForZSet().add(tmpZset, shopIdStr, item.getHotScore());
         }
         stringRedisTemplate.opsForHash().putAll(tmpHash, hash);
-        stringRedisTemplate.expire(tmpHash, ttl, TimeUnit.SECONDS);
-        stringRedisTemplate.expire(tmpZset, ttl, TimeUnit.SECONDS);
-        // RENAME 原子覆盖旧快照，避免查询读到半成品
-        stringRedisTemplate.rename(tmpHash, SNAPSHOT_HASH_KEY);
-        stringRedisTemplate.rename(tmpZset, SNAPSHOT_ZSET_KEY);
-        stringRedisTemplate.opsForValue().set(SNAPSHOT_TIME_KEY, String.valueOf(now), ttl, TimeUnit.SECONDS);
+        try {
+            // Lua 内原子完成两个 RENAME 与 time 写入，查询不会读到半成品快照
+            stringRedisTemplate.execute(REPLACE_SNAPSHOT_SCRIPT,
+                    Arrays.asList(tmpHash, SNAPSHOT_HASH_KEY, tmpZset, SNAPSHOT_ZSET_KEY, SNAPSHOT_TIME_KEY),
+                    String.valueOf(now), String.valueOf(ttl), String.valueOf(ttl * 1000L));
+        } catch (Exception e) {
+            // 替换失败时清理临时 key，避免垃圾数据残留
+            try {
+                stringRedisTemplate.delete(Arrays.asList(tmpHash, tmpZset));
+            } catch (Exception cleanupEx) {
+                log.warn("清理热榜临时快照失败 tmpHash={} tmpZset={}", tmpHash, tmpZset, cleanupEx);
+            }
+            throw e;
+        }
     }
 
     // ------------------------------------------------------------------

@@ -14,7 +14,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -110,5 +113,39 @@ class ShopServiceImplCacheTest {
         Result result = shopService.update(shop(null, "x"));
         assertFalse(result.getSuccess());
         verifyNoInteractions(shopMapper, shopCacheInvalidator);
+    }
+
+    @Test
+    @DisplayName("更新商铺：updateById 返回 false 时返回失败且不触发缓存失效")
+    void update_dbUpdateFailed_returnsFailWithoutInvalidating() {
+        Shop shop = shop(6L, "missing");
+        when(shopMapper.updateById(shop)).thenReturn(0);
+
+        Result result = shopService.update(shop);
+
+        assertFalse(result.getSuccess());
+        assertEquals("店铺不存在或更新失败", result.getErrorMsg());
+        verifyNoInteractions(shopCacheInvalidator);
+    }
+
+    @Test
+    @DisplayName("更新商铺：事务同步激活时缓存失效延迟到 afterCommit 执行，不在提交前广播")
+    void update_withActiveTransaction_invalidatesOnlyAfterCommit() {
+        Shop shop = shop(7L, "tx");
+        when(shopMapper.updateById(shop)).thenReturn(1);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            Result result = shopService.update(shop);
+
+            assertTrue(result.getSuccess());
+            verify(shopCacheInvalidator, never()).invalidate(anyLong());
+
+            List<TransactionSynchronization> synchronizations = TransactionSynchronizationManager.getSynchronizations();
+            assertEquals(1, synchronizations.size());
+            synchronizations.get(0).afterCommit();
+            verify(shopCacheInvalidator).invalidate(7L);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 }

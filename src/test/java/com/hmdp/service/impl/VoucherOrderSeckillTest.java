@@ -147,12 +147,13 @@ class VoucherOrderSeckillTest {
         stubStockDecrement(true);
         when(voucherOrderMapper.insert(any(VoucherOrder.class))).thenReturn(1);
 
-        service.handleSeckillOrder(order);
+        assertTrue(service.handleSeckillOrder(order));
 
         ArgumentCaptor<VoucherOrder> captor = ArgumentCaptor.forClass(VoucherOrder.class);
         verify(voucherOrderMapper).insert(captor.capture());
         VoucherOrder saved = captor.getValue();
         assertEquals(VoucherOrderServiceImpl.ORDER_STATUS_UNPAID, saved.getStatus());
+        assertEquals(VoucherOrderServiceImpl.ACTIVE_FLAG_OCCUPIED, saved.getActiveFlag());
         assertNotNull(saved.getCreateTime());
         assertNotNull(saved.getExpireTime());
         assertEquals(saved.getCreateTime().plusMinutes(15), saved.getExpireTime());
@@ -166,7 +167,7 @@ class VoucherOrderSeckillTest {
         VoucherOrder order = newOrder(2002L, 7L, 10L);
         when(voucherOrderMapper.selectById(2002L)).thenReturn(order);
 
-        service.handleSeckillOrder(order);
+        assertFalse(service.handleSeckillOrder(order));
 
         verify(voucherOrderMapper, never()).selectCount(any());
         verify(voucherOrderMapper, never()).insert(any(VoucherOrder.class));
@@ -174,16 +175,19 @@ class VoucherOrderSeckillTest {
     }
 
     @Test
-    @DisplayName("消费幂等：同一用户已购买过该券则忽略，不重复扣库存")
+    @DisplayName("消费幂等：同一用户已有有效订单则忽略，释放本次 Redis 预占，不重复扣库存")
     void handleSeckillOrder_userAlreadyBought_ignored() {
         VoucherOrder order = newOrder(2003L, 7L, 10L);
         when(voucherOrderMapper.selectById(2003L)).thenReturn(null);
         when(voucherOrderMapper.selectCount(any())).thenReturn(1);
 
-        service.handleSeckillOrder(order);
+        assertFalse(service.handleSeckillOrder(order));
 
         verify(voucherOrderMapper, never()).insert(any(VoucherOrder.class));
         verify(seckillVoucherService, never()).deductStock(anyLong());
+        // 释放 Lua 预占，避免 Redis 库存被白扣
+        verify(stringRedisTemplate).execute(any(RedisScript.class),
+                eq(Arrays.asList("seckill:stock:10", "seckill:order:10")), eq("7"));
     }
 
     @Test
@@ -194,7 +198,7 @@ class VoucherOrderSeckillTest {
         when(voucherOrderMapper.selectCount(any())).thenReturn(0);
         stubStockDecrement(false);
 
-        service.handleSeckillOrder(order);
+        assertFalse(service.handleSeckillOrder(order));
 
         verify(voucherOrderMapper, never()).insert(any(VoucherOrder.class));
         verify(stringRedisTemplate).execute(any(RedisScript.class),
@@ -204,8 +208,8 @@ class VoucherOrderSeckillTest {
     @Test
     @DisplayName("消息字段缺失直接忽略，不产生任何写操作")
     void handleSeckillOrder_invalidMessage_ignored() {
-        service.handleSeckillOrder(new VoucherOrder());
-        service.handleSeckillOrder(null);
+        assertFalse(service.handleSeckillOrder(new VoucherOrder()));
+        assertFalse(service.handleSeckillOrder(null));
         verifyNoInteractions(voucherOrderMapper, seckillVoucherService, stringRedisTemplate);
     }
 }

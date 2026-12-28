@@ -18,18 +18,21 @@ import com.hmdp.service.IUserService;
 import com.hmdp.utils.RedisConstants;
 import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
-import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.stream.LongStream;
 
 import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
 import static com.hmdp.utils.RedisConstants.FEED_KEY;
@@ -55,17 +58,18 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     private StringRedisTemplate stringRedisTemplate;
     @Override
     public Result queryHotBlog(Integer current) {
-        // 根据用户查询
+        if (current == null || current < 1) {
+            return Result.fail("页码不合法");
+        }
+        // 根据用户查询：点赞数降序，同赞按 id 降序保证分页稳定
         Page<Blog> page = query()
                 .orderByDesc("liked")
+                .orderByDesc("id")
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
         // 获取当前页数据
         List<Blog> records = page.getRecords();
-        // 查询用户
-        records.forEach(blog -> {
-            this.isBlogLiked(blog);
-            this.queryBlogUser(blog);
-        });
+        // 批量填充作者信息与点赞状态，避免 N+1 查询
+        fillBlogUsersAndLikes(records);
         return Result.ok(records);
     }
 
@@ -80,18 +84,21 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             //3.如果未点赞，可以点赞
             //3.1.数据库点赞数+1
             boolean isSuccess = update().setSql("liked=liked+1").eq("id", id).update();
-            //3.2.保存用户到redis的set集合  zadd key value score
-            if(isSuccess){
-                stringRedisTemplate.opsForZSet().add(key,userId.toString(),System.currentTimeMillis());
+            if(!isSuccess){
+                // 博客不存在时 update 影响 0 行，不能误报成功
+                return Result.fail("博客不存在或点赞失败");
             }
+            //3.2.保存用户到redis的set集合  zadd key value score
+            stringRedisTemplate.opsForZSet().add(key,userId.toString(),System.currentTimeMillis());
         }else {
             //4.如果已经点赞，取消点赞
             //4.1.数据库点赞数-1
             boolean isSuccess = update().setSql("liked=liked-1").eq("id", id).update();
-            if(isSuccess) {
-                //4.2.将用户从set集合中移除
-                stringRedisTemplate.opsForZSet().remove(key,userId.toString());
+            if(!isSuccess) {
+                return Result.fail("博客不存在或点赞失败");
             }
+            //4.2.将用户从set集合中移除
+            stringRedisTemplate.opsForZSet().remove(key,userId.toString());
         }
         return Result.ok();
     }
@@ -132,13 +139,20 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         }
         //查询笔记作者的所有粉丝 select* from tb_follow where follow_user_id=?
         List<Follow> follows = followService.query().eq("follow_user_id", user.getId()).list();
-        //推送笔记id给所有粉丝
-        for (Follow follow : follows) {
-            //获取粉丝id
-            Long userId = follow.getUserId();
-            //推送
-            String key=FEED_KEY+userId;
-            stringRedisTemplate.opsForZSet().add(key,blog.getId().toString(),System.currentTimeMillis());
+        //推送笔记id给所有粉丝：同一时间戳保证 Feed 顺序一致；每 500 个粉丝一批 pipeline 写入，避免逐条 RTT
+        if (follows != null && !follows.isEmpty()) {
+            final long publishedAt = System.currentTimeMillis();
+            final byte[] blogIdBytes = blog.getId().toString().getBytes(StandardCharsets.UTF_8);
+            for (int from = 0; from < follows.size(); from += 500) {
+                final List<Follow> batch = follows.subList(from, Math.min(from + 500, follows.size()));
+                stringRedisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                    for (Follow follow : batch) {
+                        byte[] key = (FEED_KEY + follow.getUserId()).getBytes(StandardCharsets.UTF_8);
+                        connection.zAdd(key, publishedAt, blogIdBytes);
+                    }
+                    return null;
+                });
+            }
         }
         // 返回id
         return Result.ok(blog.getId());
@@ -146,6 +160,10 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
 
     @Override
     public Result quertBlogOfFollow(Long max, Integer offset) {
+        //0.滚动分页参数校验
+        if (max == null || max < 0 || offset == null || offset < 0) {
+            return Result.fail("分页参数不合法");
+        }
         //1.获取当前用户
         Long userId = UserHolder.getUser().getId();
         //2.查询收件箱  zrevrangebyscore key  min max limit offset count
@@ -172,17 +190,18 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             }
 
         }
+        //3.3.本页最后一条与上一页最大时间戳相同（同一毫秒多篇跨页）：需要累加上一页的 offset，
+        //    否则下一页会重复读取本页数据；累加后等价于跳过该时间戳下已读的全部条目
+        if (minTime == max.longValue()) {
+            os += offset;
+        }
         //4.根据id查询blog
         String idStr = StrUtil.join(",", ids);
         List<Blog> blogs = query()
                 .in("id", ids).last("order by field(id," + idStr + ")").list();
 
-        for (Blog blog : blogs) {
-           //4.1.查询blog有关的用户
-            queryBlogUser(blog);
-            //4.2查询blog是否点赞
-            isBlogLiked(blog);
-        }
+        //4.1.批量填充作者信息与点赞状态，避免逐篇查询造成 N+1
+        fillBlogUsersAndLikes(blogs);
         //5.封装并返回
         ScrollResult scrollResult = new ScrollResult();
         scrollResult.setList(blogs);
@@ -204,6 +223,55 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         //3.查询blog是否点赞
         isBlogLiked(blog);
         return Result.ok(blog);
+    }
+
+    /**
+     * 批量填充博客作者信息与当前用户点赞状态：
+     * 作者一次 listByIds 查询，点赞状态一次 pipeline 查询，替代循环内逐篇查询。
+     */
+    private void fillBlogUsersAndLikes(List<Blog> blogs) {
+        if (blogs == null || blogs.isEmpty()) {
+            return;
+        }
+        Set<Long> userIds = new HashSet<>();
+        for (Blog blog : blogs) {
+            if (blog.getUserId() != null) {
+                userIds.add(blog.getUserId());
+            }
+        }
+        Map<Long, User> userMap = new HashMap<>();
+        if (!userIds.isEmpty()) {
+            List<User> users = userService.listByIds(userIds);
+            if (users != null) {
+                for (User user : users) {
+                    userMap.put(user.getId(), user);
+                }
+            }
+        }
+        UserDTO current = UserHolder.getUser();
+        List<Object> likedScores = null;
+        if (current != null) {
+            final String userIdStr = current.getId().toString();
+            likedScores = stringRedisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                for (Blog blog : blogs) {
+                    connection.zScore((BLOG_LIKED_KEY + blog.getId()).getBytes(StandardCharsets.UTF_8),
+                            userIdStr.getBytes(StandardCharsets.UTF_8));
+                }
+                return null;
+            });
+        }
+        for (int i = 0; i < blogs.size(); i++) {
+            Blog blog = blogs.get(i);
+            User user = userMap.get(blog.getUserId());
+            if (user != null) {
+                blog.setName(user.getNickName());
+                blog.setIcon(user.getIcon());
+            }
+            if (current != null) {
+                Object score = likedScores != null && i < likedScores.size() ? likedScores.get(i) : null;
+                blog.setIsLike(score != null);
+            }
+        }
     }
 
     private void isBlogLiked(Blog blog) {

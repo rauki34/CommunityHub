@@ -1271,12 +1271,13 @@ CREATE TABLE `tb_voucher_order`  (
   `status` tinyint(1) UNSIGNED NOT NULL DEFAULT 1 COMMENT '订单状态，1：未支付；2：已支付；3：已核销；4：已取消；5：退款中；6：已退款',
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '下单时间',
   `expire_time` datetime NULL DEFAULT NULL COMMENT '支付截止时间（下单时写入的订单快照）',
+  `active_flag` tinyint NULL DEFAULT 1 COMMENT '占用一人一单名额：1=占用；NULL=已取消释放（可再次购买）',
   `pay_time` timestamp NULL DEFAULT NULL COMMENT '支付时间',
   `use_time` timestamp NULL DEFAULT NULL COMMENT '核销时间',
   `refund_time` timestamp NULL DEFAULT NULL COMMENT '退款时间',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE KEY `uk_user_voucher` (`user_id`, `voucher_id`) USING BTREE COMMENT '一人一单',
+  UNIQUE KEY `uk_active_user_voucher` (`user_id`, `voucher_id`, `active_flag`) USING BTREE COMMENT '活跃订单一人一单（active_flag 为 NULL 的已取消订单不参与唯一约束）',
   KEY `idx_status_expire` (`status`, `expire_time`) USING BTREE COMMENT '超时关单扫描'
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci ROW_FORMAT = Compact;
 

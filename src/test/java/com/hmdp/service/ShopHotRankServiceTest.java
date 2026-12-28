@@ -12,9 +12,17 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.ZSetOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -31,6 +39,10 @@ class ShopHotRankServiceTest {
     private IShopService shopService;
     @Mock
     private ValueOperations<String, String> valueOperations;
+    @Mock
+    private ZSetOperations<String, String> zSetOperations;
+    @Mock
+    private HashOperations<String, Object, Object> hashOperations;
     @Mock
     private ShopHotEventMapper shopHotEventMapper;
 
@@ -139,5 +151,86 @@ class ShopHotRankServiceTest {
         assertFalse(service.consumeEvent(new ShopHotEvent().setShopId(1L).setEventType("VIEW")));
         assertFalse(service.consumeEvent(new ShopHotEvent().setEventId("x").setShopId(1L).setEventType("UNKNOWN")));
         verifyNoInteractions(stringRedisTemplate, shopHotEventMapper);
+    }
+
+    @Test
+    @DisplayName("消费：DB 唯一键冲突（去重 key 过期后重放）直接忽略，不再重复累加窗口计数")
+    void consumeEvent_dbDuplicate_doesNotUpdateWindowCounters() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("hot:dedupe:order:9"), eq("1"), anyLong(), any())).thenReturn(true);
+        when(shopHotEventMapper.insert(any(ShopHotEvent.class)))
+                .thenThrow(new DuplicateKeyException("duplicate event_id"));
+        ShopHotEvent event = new ShopHotEvent().setEventId("order:9").setShopId(1L)
+                .setUserId(2L).setEventType("ORDER").setEventTime(System.currentTimeMillis());
+
+        assertFalse(service.consumeEvent(event));
+
+        verify(shopHotEventMapper, never()).delete(any());
+        verify(stringRedisTemplate, never()).opsForZSet();
+    }
+
+    @Test
+    @DisplayName("消费：计数更新失败时回滚刚插入的 DB 行并释放去重 key，抛出异常交给 MQ 重试")
+    void consumeEvent_counterFailure_rollsBackDbRowAndDedupeKey() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("hot:dedupe:view:fail"), eq("1"), anyLong(), any())).thenReturn(true);
+        when(shopHotEventMapper.insert(any(ShopHotEvent.class))).thenReturn(1);
+        when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOperations);
+        when(zSetOperations.incrementScore(anyString(), anyString(), anyDouble()))
+                .thenThrow(new RuntimeException("redis down"));
+        ShopHotEvent event = new ShopHotEvent().setEventId("view:fail").setShopId(1L)
+                .setUserId(2L).setEventType("VIEW").setEventTime(System.currentTimeMillis());
+
+        assertThrows(RuntimeException.class, () -> service.consumeEvent(event));
+
+        verify(shopHotEventMapper).delete(any());
+        verify(stringRedisTemplate).delete("hot:dedupe:view:fail");
+    }
+
+    @Test
+    @DisplayName("快照刷新：抢不到分布式锁直接跳过，不查数据也不写快照")
+    void refreshSnapshot_lockNotAcquired_skips() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq(ShopHotRankService.REFRESH_LOCK_KEY), anyString(),
+                eq(10L), eq(TimeUnit.SECONDS))).thenReturn(false);
+
+        assertEquals(0, service.refreshSnapshot());
+
+        verify(stringRedisTemplate, never()).opsForZSet();
+        verify(shopHotEventMapper, never()).selectList(any());
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
+    }
+
+    @Test
+    @DisplayName("快照刷新：抢到锁后用 Lua 原子替换快照（临时 key 带 UUID 后缀）并比对 token 释放锁")
+    void refreshSnapshot_lockAcquired_usesAtomicReplaceScript() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq(ShopHotRankService.REFRESH_LOCK_KEY), anyString(),
+                eq(10L), eq(TimeUnit.SECONDS))).thenReturn(true);
+        when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOperations);
+        when(zSetOperations.range(anyString(), anyLong(), anyLong())).thenReturn(Collections.emptySet());
+        ShopHotEvent dbEvent = new ShopHotEvent().setEventId("view:db").setShopId(3L)
+                .setUserId(9L).setEventType("VIEW").setEventTime(System.currentTimeMillis());
+        when(shopHotEventMapper.selectList(any())).thenReturn(Collections.singletonList(dbEvent));
+        when(shopService.listByIds(anyList())).thenReturn(Collections.emptyList());
+        when(stringRedisTemplate.opsForHash()).thenReturn(hashOperations);
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any())).thenReturn(1L);
+
+        assertEquals(1, service.refreshSnapshot());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> keysCaptor = ArgumentCaptor.forClass(List.class);
+        verify(stringRedisTemplate).execute(any(RedisScript.class), keysCaptor.capture(), any(), any(), any());
+        List<String> keys = keysCaptor.getValue();
+        assertEquals(5, keys.size());
+        assertTrue(keys.get(0).startsWith(ShopHotRankService.SNAPSHOT_HASH_KEY + ":tmp:"), "临时 Hash key 应带唯一后缀");
+        assertEquals(ShopHotRankService.SNAPSHOT_HASH_KEY, keys.get(1));
+        assertTrue(keys.get(2).startsWith(ShopHotRankService.SNAPSHOT_ZSET_KEY + ":tmp:"), "临时 ZSET key 应带唯一后缀");
+        assertEquals(ShopHotRankService.SNAPSHOT_ZSET_KEY, keys.get(3));
+        assertEquals(ShopHotRankService.SNAPSHOT_TIME_KEY, keys.get(4));
+        assertNotEquals(keys.get(0), keys.get(2));
+        // 释放刷新锁同样走 Lua 比对 token
+        verify(stringRedisTemplate).execute(any(RedisScript.class),
+                eq(Collections.singletonList(ShopHotRankService.REFRESH_LOCK_KEY)), anyString());
     }
 }

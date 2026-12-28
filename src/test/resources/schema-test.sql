@@ -7,11 +7,12 @@ CREATE TABLE tb_voucher_order (
     status TINYINT DEFAULT 1 NOT NULL,
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
     expire_time TIMESTAMP NULL,
+    active_flag TINYINT NULL DEFAULT 1,
     pay_time TIMESTAMP NULL,
     use_time TIMESTAMP NULL,
     refund_time TIMESTAMP NULL,
     update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT uk_user_voucher UNIQUE (user_id, voucher_id)
+    CONSTRAINT uk_active_user_voucher UNIQUE (user_id, voucher_id, active_flag)
 );
 CREATE INDEX idx_status_expire ON tb_voucher_order (status, expire_time);
 

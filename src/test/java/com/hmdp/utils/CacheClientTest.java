@@ -6,12 +6,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -147,7 +151,7 @@ class CacheClientTest {
         oldShop.setName("old");
         when(valueOperations.get("cache:shop:1"))
                 .thenReturn(logicalExpireJson(oldShop, LocalDateTime.now().minusSeconds(1)));
-        when(valueOperations.setIfAbsent(eq("lock:shop:1"), eq("1"), anyLong(), eq(TimeUnit.SECONDS)))
+        when(valueOperations.setIfAbsent(eq("lock:shop:1"), anyString(), anyLong(), eq(TimeUnit.SECONDS)))
                 .thenReturn(true);
         Shop fresh = newShop(1L);
         fresh.setName("fresh");
@@ -157,22 +161,32 @@ class CacheClientTest {
 
         // 过期时先返回旧值，保证可用性
         assertEquals("old", result.getName());
-        // 异步重建：写回逻辑过期缓存，并释放 lock:shop:1（而不是删除 cache:shop:1）
+        // 锁值必须是唯一 token，不能是常量 "1"
+        ArgumentCaptor<String> tokenCaptor = ArgumentCaptor.forClass(String.class);
+        verify(valueOperations).setIfAbsent(eq("lock:shop:1"), tokenCaptor.capture(),
+                eq(RedisConstants.LOCK_SHOP_TTL), eq(TimeUnit.SECONDS));
+        String token = tokenCaptor.getValue();
+        assertNotEquals("1", token);
+        assertEquals(token, UUID.fromString(token).toString(), "锁值应为 UUID 形状的持有者标识");
+        // 异步重建：写回逻辑过期缓存，并通过 Lua 比对 token 释放 lock:shop:1（不直接 delete 任何 key）
         verify(valueOperations, timeout(2000)).set(eq("cache:shop:1"), argThat(json -> {
             RedisData data = JSONUtil.toBean(json, RedisData.class);
             return json.contains("fresh") && data.getExpireTime().isAfter(LocalDateTime.now());
         }));
-        verify(stringRedisTemplate, timeout(2000)).delete("lock:shop:1");
+        verify(stringRedisTemplate, timeout(2000)).execute(any(RedisScript.class),
+                eq(Collections.singletonList("lock:shop:1")), eq(token));
         verify(stringRedisTemplate, never()).delete("cache:shop:1");
+        verify(stringRedisTemplate, never()).delete("lock:shop:1");
+        verify(stringRedisTemplate, never()).delete(anyString());
     }
 
     @Test
-    @DisplayName("逻辑过期：拿不到重建锁时不查库不写缓存")
+    @DisplayName("逻辑过期：拿不到重建锁时不查库不写缓存、不释放锁")
     void logicalExpire_lockNotAcquired_skipsRebuild() {
         Shop oldShop = newShop(1L);
         when(valueOperations.get("cache:shop:1"))
                 .thenReturn(logicalExpireJson(oldShop, LocalDateTime.now().minusSeconds(1)));
-        when(valueOperations.setIfAbsent(eq("lock:shop:1"), eq("1"), anyLong(), eq(TimeUnit.SECONDS)))
+        when(valueOperations.setIfAbsent(eq("lock:shop:1"), anyString(), anyLong(), eq(TimeUnit.SECONDS)))
                 .thenReturn(false);
         AtomicInteger dbCalls = new AtomicInteger();
 
@@ -186,6 +200,7 @@ class CacheClientTest {
         verify(valueOperations, after(200).never()).set(startsWith("cache:shop:"), anyString(), anyLong(), any());
         assertEquals(0, dbCalls.get());
         verify(stringRedisTemplate, never()).delete(anyString());
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
     }
 
     @Test
@@ -194,13 +209,15 @@ class CacheClientTest {
         Shop oldShop = newShop(5L);
         when(valueOperations.get("cache:shop:5"))
                 .thenReturn(logicalExpireJson(oldShop, LocalDateTime.now().minusSeconds(1)));
-        when(valueOperations.setIfAbsent(eq("lock:shop:5"), eq("1"), anyLong(), eq(TimeUnit.SECONDS)))
+        when(valueOperations.setIfAbsent(eq("lock:shop:5"), anyString(), anyLong(), eq(TimeUnit.SECONDS)))
                 .thenReturn(true);
 
         cacheClient.queryWithLogicalExpire(RedisConstants.CACHE_SHOP_KEY, 5L, Shop.class,
                 id -> null, RedisConstants.CACHE_SHOP_TTL, TimeUnit.MINUTES);
 
         verify(valueOperations, timeout(2000)).set("cache:shop:5", "", RedisConstants.CACHE_NULL_TTL, TimeUnit.MINUTES);
-        verify(stringRedisTemplate, timeout(2000)).delete("lock:shop:5");
+        verify(stringRedisTemplate, timeout(2000)).execute(any(RedisScript.class),
+                eq(Collections.singletonList("lock:shop:5")), anyString());
+        verify(stringRedisTemplate, never()).delete(anyString());
     }
 }

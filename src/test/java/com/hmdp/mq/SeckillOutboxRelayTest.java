@@ -91,6 +91,8 @@ class SeckillOutboxRelayTest {
         assertEquals(7L, sent.getUserId());
         assertEquals(10L, sent.getVoucherId());
         verify(streamOperations).acknowledge("stream.orders", "seckill-order-relay", "1-0");
+        // 投递并 ACK 成功后删除该条，避免 Stream 无限增长
+        verify(streamOperations).delete("stream.orders", "1-0");
     }
 
     @Test
@@ -104,6 +106,7 @@ class SeckillOutboxRelayTest {
 
         assertEquals(0, relayed);
         verify(streamOperations, never()).acknowledge(anyString(), anyString(), anyString());
+        verify(streamOperations, never()).delete(anyString(), any(String[].class));
 
         // 下一轮：消息从 pending-list 被重新读取并投递成功
         reset(streamOperations, rocketMQTemplate);
@@ -112,6 +115,7 @@ class SeckillOutboxRelayTest {
         int retried = relay.relayOnce();
         assertEquals(1, retried);
         verify(streamOperations).acknowledge("stream.orders", "seckill-order-relay", "2-0");
+        verify(streamOperations).delete("stream.orders", "2-0");
     }
 
     @Test
@@ -125,6 +129,7 @@ class SeckillOutboxRelayTest {
         assertEquals(1, relayed);
         verify(rocketMQTemplate, never()).convertAndSend(anyString(), anyString());
         verify(streamOperations).acknowledge("stream.orders", "seckill-order-relay", "3-0");
+        verify(streamOperations).delete("stream.orders", "3-0");
     }
 
     @Test
@@ -178,6 +183,7 @@ class SeckillOutboxRelayTest {
         assertEquals(1, relay.relayOnce());
         verify(rocketMQTemplate).convertAndSend(eq("seckill-order-topic"), anyString());
         verify(streamOperations).acknowledge("stream.orders", "seckill-order-relay", "9-0");
+        verify(streamOperations).delete("stream.orders", "9-0");
     }
 
     @Test
