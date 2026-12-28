@@ -5,6 +5,7 @@ import com.hmdp.entity.ShopHotEvent;
 import com.hmdp.mq.SeckillOutboxRelay;
 import com.hmdp.service.ShopHotRankService;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -47,11 +49,22 @@ class ShopHotRankIntegrationTest {
 
     @BeforeEach
     void clean() {
+        // 本类所有用例都依赖真实 Redis：未启动时跳过而不是报 Error，保持无 Redis 环境 mvn test 可通过
+        Assumptions.assumeTrue(redisAvailable(), "本地 Redis 未启动，跳过");
         jdbcTemplate.update("DELETE FROM tb_shop_hot_event");
         jdbcTemplate.update("DELETE FROM tb_shop");
         Set<String> keys = stringRedisTemplate.keys("hot:*");
         if (keys != null && !keys.isEmpty()) {
             stringRedisTemplate.delete(keys);
+        }
+    }
+
+    private boolean redisAvailable() {
+        try {
+            String pong = stringRedisTemplate.execute((RedisCallback<String>) connection -> connection.ping());
+            return "PONG".equalsIgnoreCase(pong);
+        } catch (Exception e) {
+            return false;
         }
     }
 
