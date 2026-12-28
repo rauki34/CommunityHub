@@ -189,7 +189,8 @@ python loadtest/parse_result.py loadtest/result.jtl
 
 ```bash
 mvn test -Dtest='ApplicationConfigTest,CacheClientTest,ShopLocalCacheTest,ShopCacheInvalidatorTest,CacheDeleteListenerTest,ShopServiceImplCacheTest,VoucherOrderSeckillTest,SeckillOutboxRelayTest,SeckillVoucherListenerTest,SeckillLuaRedisTest,OrderLifecycleIntegrationTest,ShopHotRankIntegrationTest,ShopHotRankServiceTest,ShopHotEventListenerTest,UploadPathTest,ShopTypeServiceImplTest,ShopServiceImplQueryByTypeTest,BlogFeedCursorTest,RateLimitAspectTest'
-# Tests run: 104, Failures: 0, Errors: 0, Skipped: 0
+# 启动 Redis: Tests run: 104, Failures: 0, Errors: 0, Skipped: 0
+# 未启动 Redis: Tests run: 104, Failures: 0, Errors: 0, Skipped: 8
 ```
 
 原有的 `HmDianPingApplicationTests`、`ShopCacheTest`、`VoucherOrderControllerTest` 依赖真实的 MySQL/RocketMQ 数据，未纳入上述命令，可在联调环境按需执行。
